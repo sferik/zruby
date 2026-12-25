@@ -393,6 +393,44 @@ class TestCoverage < ZRuby::TestCase
     assert_equal [8, 4, 2, 6, 10, 11, 10, 10, 13, 14, 13, 17, 16], branches(source).keys.map { |key| key[1] }
   end
 
+  def test_the_order_of_branches_in_a_case
+    # What the conditions are compared with comes after every `when`.
+    assert_equal [2, 3, 4, 5, 6, 2, 7], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = 2
+      case (x if String)
+      when (1 if String)
+        2 if String
+      when (3 if String)
+        4 if String
+      else 5 if String
+      end
+    RUBY
+    # Without it, each body comes before its conditions.
+    assert_equal [2, 4, 3, 6, 5], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = nil
+      case
+      when (x if String)
+        2 if String
+      when (x if String)
+        4 if String
+      end
+    RUBY
+    # A pattern is compiled after the code it leads to.
+    assert_equal [2, 2, 4, 3, 5], branches(<<~RUBY).keys.map { |key| key[1] }
+      x = 2
+      case (x if String)
+      in ^((1 if String))
+        2 if String
+      else 3 if String
+      end
+    RUBY
+  end
+
+  def test_a_side_that_never_runs_still_branches
+    expected = { [:if, 2, 0, 2, 15] => { [:then, 2, 0, 2, 1] => 0, [:else, 2, 0, 2, 15] => 1 } }
+    assert_equal expected, branches("x = 1\n1 if false && x\n")
+  end
+
   def test_constant_predicates_do_not_branch
     assert_equal({}, silently { branches("x = 1\n1 if true\n1 unless (false)\n1 if [x]\n1 if \"\#{x}\"\n1 ? 2 : 3\n") })
     # Nor is there anything in code that is left out.
