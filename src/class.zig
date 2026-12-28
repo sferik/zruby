@@ -2252,7 +2252,7 @@ pub const RClass = extern struct {
         try rt.definePrivateFrozenMethod(rt.cModule, "included", modIncluded);
         try rt.defineSingletonMethod(rt.cModule, "nesting", modNesting);
         // Final so the compiler can fold `::String === x` into a type test.
-        try rt.defineFinalMethod(rt.cModule, "===", modEqq);
+        try rt.defineFrozenMethod(rt.cModule, "===", modEqq);
         try rt.defineFrozenMethod(rt.cModule, "name", modName);
         try rt.defineFrozenMethod(rt.cModule, "set_temporary_name", modSetTemporaryName);
         try rt.defineFrozenMethod(rt.cModule, "ancestors", modAncestors);

@@ -2141,13 +2141,6 @@ pub const Runtime = struct {
         return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .public, .frozen);
     }
 
-    /// `defineMethod`, locked like a `# @final` def: nothing may override it unless
-    /// `ZRUBY_RELAXED` is set, so the compiler can fold a call to it.
-    pub fn defineFinalMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
-        const w = comptime nativeWrap(f);
-        return self.defineMethodRawWithVisiAndLock(class, name, w.func, w.arity, .public, .final);
-    }
-
     pub fn definePrivateMethod(self: *Runtime, class: Value, name: []const u8, comptime f: anytype) !void {
         const w = comptime nativeWrap(f);
         return self.defineMethodRawWithVisi(class, name, w.func, w.arity, .private);
@@ -2473,7 +2466,7 @@ pub const Runtime = struct {
             .final
         else if (entry.lock == .frozen and entry.owner == class)
             .frozen
-        else if (entry.lock == .frozen and entry.builtin and self.shadowsExact(class, existing))
+        else if (entry.lock == .frozen and entry.builtin and (self.shadowsExact(class, existing) or self.shadowsTypeTest(class, entry)))
             .shadow
         else
             return null;
@@ -2493,6 +2486,32 @@ pub const Runtime = struct {
                 // Past what `class` would add to: its own method still wins.
                 const mt = RClass.chainMethodTable(k);
                 if (mt.isHeapObject() and mt.cast(IdTable).get(id) != null) break;
+                if (k == class) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether a method `class` defines or includes hides an `is_a?` or `===` that
+    /// sealed code tests a value's atom for instead of calling.
+    fn shadowsTypeTest(self: *Runtime, class: Value, entry: *const RMethod) bool {
+        const name = self.id2name(entry.name);
+        if (entry.owner == self.mKernel) {
+            if (!std.mem.eql(u8, name, "is_a?") and !std.mem.eql(u8, name, "kind_of?")) return false;
+            // An instance of a subclass has the same atom. The other classes with
+            // atoms of their own can't be subclassed, and `shadowsExact` has them.
+            var k = class;
+            while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
+                if (k == self.cString or k == self.cArray or k == self.cHash) return true;
+            }
+            return false;
+        }
+        if (entry.owner != self.cModule or !std.mem.eql(u8, name, "===")) return false;
+        // Only `===` on the class itself is folded, so a subclass can have its own.
+        const tested = [_]Value{ self.cInteger, self.cFloat, self.cSymbol, self.cNilClass, self.cTrueClass, self.cFalseClass, self.cString, self.cArray, self.cHash };
+        for (tested) |t| {
+            var k = self.classOf(t);
+            while (k.isHeapObject()) : (k = k.cast(RClass).getSuper()) {
                 if (k == class) return true;
             }
         }

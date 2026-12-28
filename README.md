@@ -715,6 +715,24 @@ end
 The same goes for `Object`, `Comparable`, or anything else `String` would find the new method through.
 Your own classes, including subclasses of `String`, can define `frozen?` as usual.
 
+They can define `is_a?`, `kind_of?` and a `===` for the class itself too, or undefine them, with two exceptions.
+The compiler turns `x.is_a?(::String)` in to a type test when it knows `x` is one of the core types, so `String`, `Array`, `Hash` and their subclasses have to keep the `is_a?` and `kind_of?` they came with.
+It does the same with `::String === x`, so you can't define `===` on `String`, `Array`, `Hash`, `Integer`, `Float`, `Symbol`, `NilClass`, `TrueClass` or `FalseClass` themselves, but you can on their subclasses:
+
+```ruby
+class Proxy
+  def is_a?(klass) # fine
+    klass == Integer || super
+  end
+end
+
+class Text < String
+  def is_a?(klass) # boom
+    klass == Integer || super
+  end
+end
+```
+
 Refinements follow the same rule.
 A refinement can add methods to a builtin class, but it can't override one that can't be monkey patched:
 

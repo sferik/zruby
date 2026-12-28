@@ -4115,7 +4115,7 @@ test "is_a? is left alone in untrusted code" {
 test "is_a?(::C) narrows a union in sealed code, but not a bare C or a receiver that may be a BasicObject" {
     const allocator = std.testing.allocator;
 
-    // `Kernel#is_a?` is final when sealed, so the String-or-Integer union folds to an
+    // Neither class can have its own `is_a?` when sealed, so the union folds to an
     // `istype` and the else arm sees only the Integer: `abs` and `to_s` bind to it.
     const union_ = try compileSealedScope(allocator, "<test>",
         \\ #: (String|Integer) -> String
@@ -4160,7 +4160,7 @@ test "is_a?(::C) narrows a union in sealed code, but not a bare C or a receiver 
 test "::C === x narrows x in sealed code, in a case too" {
     const allocator = std.testing.allocator;
 
-    // `Module#===` is final when sealed, so the test is an `istype` on the argument,
+    // `String` can't have its own `===` when sealed, so the test is an `istype` on the argument,
     // and the arm that misses the String sees only the Integer.
     inline for (.{
         \\ #: (String|Integer) -> String

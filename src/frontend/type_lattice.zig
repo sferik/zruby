@@ -643,18 +643,29 @@ fn indexInsn(op: @typeInfo(@typeInfo(@TypeOf(indexFold)).@"fn".return_type.?).op
     };
 }
 
-/// `Kernel#is_a?` and `Module#===` are final, so sealed code can fold a call to
-/// either whatever the receiver's class.
-fn foldsFinal(kind: CallFold, call: anytype, recv: TypeSet) bool {
+/// Whether sealed code can fold a call to `is_a?` or `===` on a receiver whose exact
+/// class isn't known. `Runtime.shadowsTypeTest` keeps programs from overriding these.
+fn foldsTypeTest(kind: CallFold, call: anytype, recv: TypeSet) bool {
     if (call.flags.super or call.flags.dispatch or call.flags.has_splat) return false;
     return switch (kind) {
-        // A `BasicObject` has no `is_a?`, and has to raise.
-        .is_a, .frozen_p => !recv.isBottom() and !recv.contains(.object),
+        // Any other class can override `is_a?`, and a `BasicObject` doesn't have one.
+        .is_a => !recv.isBottom() and recv.atoms.subsetOf(type_tested),
+        // A `BasicObject` has no `frozen?`, and has to raise.
+        .frozen_p => !recv.isBottom() and !recv.contains(.object),
         // The receiver is the class `builtinTypes` finds, and `===` takes anything.
         .eqq => true,
         else => false,
     };
 }
+
+/// The atoms whose class `Atom.className` names.
+const type_tested: object.Atoms = blk: {
+    var set: object.Atoms = .empty;
+    for (std.enums.values(object.Atom)) |atom| {
+        if (atom.className() != null) set.insert(atom);
+    }
+    break :blk set;
+};
 
 /// A Fixnum or Bignum, which the arithmetic instructions take.
 fn isInteger(set: TypeSet) bool {
@@ -1171,7 +1182,7 @@ pub fn fold(arena: std.mem.Allocator, rpo: []const *BasicBlock, types: []const T
                     if (call.block != null) continue;
                     if (call.flags.has_splat or call.flags.has_forward or call.flags.has_kwsplat or call.flags.kw_names.len != 0) continue;
                     const kind = call_folds.get(call.name) orelse continue;
-                    if (!trusted and !(sealed and class != null) and !(sealed and foldsFinal(kind, call, recv_type))) continue;
+                    if (!trusted and !(sealed and class != null) and !(sealed and foldsTypeTest(kind, call, recv_type))) continue;
 
                     // Each rewrite overwrites the call with an op that doesn't own a
                     // params slice; the discarded slice lives in the function arena, so
