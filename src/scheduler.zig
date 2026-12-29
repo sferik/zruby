@@ -632,6 +632,15 @@ pub const Scheduler = struct {
                 }
             } else |_| {}
         };
+        if (rt.intern("finish")) |id| {
+            _ = rt.dispatch(id, ts.rthread, &.{}) catch |e| {
+                // Its joining threads get to see that a scheduler couldn't be told.
+                ts.rthread.cast(RThread).escaped = e;
+                if (e == error.RubyException) {
+                    rt.heap.writeRef(ts.rthread, &ts.rthread.cast(RThread).exception, rt.ec().errinfo);
+                }
+            };
+        } else |_| {}
         ts.uninterruptible = was_uninterruptible;
         // A non-main thread that called `Process.fork` became the child's main thread.
         // Its block returning ends the child process rather than reaping `sched.main`.
@@ -652,6 +661,21 @@ pub const Scheduler = struct {
     /// A thread killed or sent an exception before it first ran never starts its body.
     fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
         try rt.checkThreadInterrupt(false);
+        const result = callBody(rt, ts);
+        if (!ts.fiber_scheduled) return result;
+
+        // The other fibers finish first. An error here replaces the thread's own.
+        const scope = rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(result catch Value.qnil);
+        const errinfo = scope.holdRef(rt.ec().errinfo);
+        _ = try rt.callRuby(rt.cFiber, "set_scheduler", &.{Value.qnil});
+        rt.ec().errinfo = errinfo.get();
+        _ = try result;
+        return held.get();
+    }
+
+    fn callBody(rt: *Runtime, ts: *ThreadState) Error!Value {
         const call = try rt.intern("call");
         if (ts.kwargs.cast(RHash).size() == 0) return rt.dispatch(call, ts.body, ts.args.cast(RArray).slice());
         const send_kw = try rt.intern("__send_kw");
