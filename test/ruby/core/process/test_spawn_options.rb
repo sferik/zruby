@@ -109,6 +109,20 @@ class TestProcessSpawnOptions < ZRuby::TestCase
     w.close
   end
 
+  # The flag is shared by every copy of the descriptor, so what the child changes shows here.
+  def test_inherited_nonblocking_stdio
+    runs = [-> { exec "true" }, -> { Process.wait spawn("true"); exit!(true) }]
+    runs.each do |run|
+      r, w = IO.pipe
+      r.fcntl(Fcntl::F_SETFL, r.fcntl(Fcntl::F_GETFL) | File::NONBLOCK)
+      Process.wait(fork { $stdin.reopen(r); run.call })
+      assert_equal 0, r.fcntl(Fcntl::F_GETFL) & File::NONBLOCK
+    ensure
+      r.close
+      w.close
+    end
+  end
+
   def test_out_of_descriptors
     pid = fork do
       Process.setrlimit(:NOFILE, 40)

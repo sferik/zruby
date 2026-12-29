@@ -94,7 +94,6 @@ class TestIOPopenFork < ZRuby::TestCase
     reader&.close
   end
 
-  # `cat` finds nothing to read at first.
   def test_the_child_can_exec_a_program
     { "r+" => "through cat", "w" => nil }.each do |mode, expected|
       reader, writer = IO.pipe
@@ -104,7 +103,6 @@ class TestIOPopenFork < ZRuby::TestCase
         exec "cat"
       end
       writer.close
-      sleep 0.05
       io.write "through cat"
       io.close_write
       assert_equal expected, io.read if expected

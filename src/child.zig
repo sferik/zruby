@@ -170,6 +170,13 @@ fn resetSignals() void {
 
 fn run(command: Command) Failure {
     if (apply(command.options, command.copies)) |failure| return failure;
+    // Most programs don't expect their stdio to be nonblocking, as our pipes are. This is seen
+    // through every copy of the descriptor, so in this process too. CRuby does the same.
+    const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    for (0..3) |fd| {
+        const flags = c.fcntl(@intCast(fd), c.F.GETFL);
+        if (flags >= 0 and flags & nonblock != 0) _ = c.fcntl(@intCast(fd), c.F.SETFL, flags & ~nonblock);
+    }
     const path = command.path orelse return .{ .step = .exec, .err = .NOENT };
     const args = command.argv[1..];
     _ = c.execve(path, args.ptr, command.env);
