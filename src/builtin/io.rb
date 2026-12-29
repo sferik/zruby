@@ -643,24 +643,32 @@ class IO
       cmd = Primitive.coerce_to(cmd, :str)
     end
 
+    # Which of the child's descriptors the IO is connected to.
+    piped = if Primitive.rb_builtin_is_fixnum(mode)
+      [[1], [0], [0, 1]][mode & 3]
+    elsif mode.include?("+")
+      [0, 1]
+    else
+      mode.start_with?("r") ? [1] : [0]
+    end
+
     if cmd == "-"
-      r, w = IO.pipe
+      raise ArgumentError, "invalid access mode #{mode}" if piped.nil?
+      if piped.size == 2
+        ours, theirs = Primitive.rb_builtin_io_pipe(true).map { |fd| Primitive.rb_builtin_io_for_fd(IO, fd, "r+", true, -1) }
+      elsif piped == [0]
+        theirs, ours = IO.pipe
+      else
+        ours, theirs = IO.pipe
+      end
       pid = Process.fork
       if pid.nil?
-        writable = if Primitive.rb_builtin_is_fixnum(mode)
-          (mode & 0x3) != 0
-        else
-          mode.start_with?("w") || mode.start_with?("a")
-        end
-        if writable
-          w.close
-          $stdin.reopen(r)
-          r.close
-        else
-          r.close
-          $stdout.reopen(w)
-          w.close
-        end
+        ours.close
+        $stdin.reopen(theirs) if piped.include?(0)
+        $stdout.reopen(theirs) if piped.include?(1)
+        # Our pipes are nonblocking, which a program that the child may `exec` doesn't expect.
+        Primitive.rb_builtin_io_set_nonblock(theirs, false)
+        theirs.close
         return nil unless block_given?
         # The child ends with the block, whichever way the block ends: no `ensure` or
         # `at_exit` of the parent runs in it, and its status is always 0.
@@ -675,18 +683,8 @@ class IO
           end
         end
       else
-        writable = if Primitive.rb_builtin_is_fixnum(mode)
-          (mode & 0x3) != 0
-        else
-          mode.start_with?("w") || mode.start_with?("a")
-        end
-        if writable
-          r.close
-          io = Primitive.rb_builtin_io_for_fd(self, w, mode, true, pid)
-        else
-          w.close
-          io = Primitive.rb_builtin_io_for_fd(self, r, mode, true, pid)
-        end
+        theirs.close
+        io = Primitive.rb_builtin_io_for_fd(self, ours, mode, true, pid)
         Primitive.rb_builtin_io_apply_open_opts(io, mode, opts)
         return io unless block_given?
         begin
@@ -700,13 +698,6 @@ class IO
     env_pairs = __exec_env(env) if env
     name, program, argv = __exec_command(cmd, cmd_args, path)
     exec_opts, opts = opts.partition { |k, _| __exec_option?(k) }.map(&:to_h)
-    piped = if Primitive.rb_builtin_is_fixnum(mode)
-      [[1], [0], [0, 1]][mode & 3]
-    elsif mode.include?("+")
-      [0, 1]
-    else
-      mode.start_with?("r") ? [1] : [0]
-    end
     io = __exec_options(exec_opts, piped || []) do |options|
       __exec_start(self, program, argv, env_pairs, mode, options, { exec: name })
     end
@@ -735,7 +726,7 @@ class IO
     end
     r = allocate
     w = allocate
-    fds = Primitive.rb_builtin_io_pipe
+    fds = Primitive.rb_builtin_io_pipe(false)
     Primitive.send(r, :initialize, fds[0], r_mode, **opts)
     Primitive.send(w, :initialize, fds[1], "w")
     Primitive.rb_builtin_io_mark_pipe(r)

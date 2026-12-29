@@ -51,4 +51,67 @@ class TestIOPopenFork < ZRuby::TestCase
     io.close
     assert_equal 5, $?.exitstatus
   end
+
+  def test_the_read_write_modes_connect_both_directions
+    ["r+", "w+", "a+", "r+b", IO::RDWR].each do |mode|
+      result = IO.popen("-", mode) do |io|
+        if io
+          io.write "hello"
+          io.close_write
+          [io.read, io.pid.class]
+        else
+          print $stdin.read.upcase
+        end
+      end
+      assert_equal ["HELLO", Integer], result
+      assert_equal 0, $?.exitstatus
+    end
+  end
+
+  def test_a_conversation_with_the_child
+    IO.popen("-", "r+") do |io|
+      if io
+        3.times do |i|
+          io.puts i
+          assert_equal "#{i * 2}\n", io.gets
+        end
+        io.close_write
+        assert_nil io.gets
+      else
+        $stdout.sync = true
+        while (line = $stdin.gets) do puts line.to_i * 2 end
+      end
+    end
+  end
+
+  def test_the_one_way_modes
+    assert_equal "out", IO.popen("-", "r") { |io| io ? io.read : print("out") }
+    reader, writer = IO.pipe
+    IO.popen("-", "w") { |io| io ? io.write("in") : writer.syswrite($stdin.read.upcase) }
+    writer.close
+    assert_equal "IN", reader.read
+  ensure
+    reader&.close
+  end
+
+  # `cat` finds nothing to read at first.
+  def test_the_child_can_exec_a_program
+    { "r+" => "through cat", "w" => nil }.each do |mode, expected|
+      reader, writer = IO.pipe
+      io = IO.popen("-", mode)
+      if io.nil?
+        $stdout.reopen(writer) if mode == "w"
+        exec "cat"
+      end
+      writer.close
+      sleep 0.05
+      io.write "through cat"
+      io.close_write
+      assert_equal expected, io.read if expected
+      io.close unless io.closed?
+      assert_equal 0, $?.exitstatus
+      assert_equal expected ? "" : "through cat", reader.read
+      reader.close
+    end
+  end
 end
