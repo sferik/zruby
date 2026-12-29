@@ -54,8 +54,7 @@ class TestFilenoKeepsFile < ZRuby::TestCase
   end
 
   def test_socket
-    server = UNIXServer.new(path = "/tmp/zruby-fileno-#{$$}.sock")
-    File.unlink(path)
+    server = TCPServer.new("127.0.0.1", 0)
     fd = server.fileno
     churn
     assert_equal true, open?(fd)
