@@ -2042,12 +2042,43 @@ pub const Compiler = struct {
         else
             true;
 
-        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0)
-            return try cc.compileSafeNavCall(scope, node, try cc.compileNode(scope, node.*.receiver.?), is_self_call);
+        if ((node.*.base.flags & c.PM_CALL_NODE_FLAGS_SAFE_NAVIGATION) != 0) {
+            const recv = try cc.compileNode(scope, node.*.receiver.?);
+            try cc.keepReceiver(scope, node, recv);
+            return try cc.compileSafeNavCall(scope, node, recv, is_self_call);
+        }
 
         // A call on `self` names no receiver: it reads the frame's.
         const recv_op: Scope.Receiver = if (is_self_call) .self else .{ .value = try cc.compileNode(scope, node.*.receiver.?) };
+        if (recv_op == .value) try cc.keepReceiver(scope, node, recv_op.value);
         return try cc.compileCallWithReceiver(scope, node, recv_op, is_self_call, try cc.typedNew(scope, node));
+    }
+
+    /// A local is dead after its last use, and an `IO` closes its descriptor when it's
+    /// collected. The number that `io.fileno` answers has to stay good while the frame that
+    /// holds `io` runs, as in CRuby, so a local asked for one is kept until then. That goes
+    /// for `ios.map(&:fileno)` too, but not for `io.to_i`: nearly every `to_i` is on a
+    /// number or a String, and the store would slow those down.
+    fn keepReceiver(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, value: *Insn) !void {
+        const recv = node.*.receiver.?;
+        if (c.PM_NODE_TYPE(recv) != c.PM_LOCAL_VARIABLE_READ_NODE) return;
+        if (!std.mem.eql(u8, cc.stringFromId(node.*.name), "fileno") and !passesFileno(node)) return;
+
+        const local: *const c.pm_local_variable_read_node_t = @ptrCast(@alignCast(recv));
+        // Anything further out is captured, and lives in its own frame's env.
+        if (realDepth(scope, @intCast(local.*.depth)) != 0) return;
+        const slot = scope.localSlot(local.*.name) orelse return;
+        if (scope.isCaptured(scope.local_vars[slot])) return;
+        try scope.pushKeepLocal(slot, value);
+    }
+
+    fn passesFileno(node: *const c.pm_call_node_t) bool {
+        const block = node.*.block orelse return false;
+        if (c.PM_NODE_TYPE(block) != c.PM_BLOCK_ARGUMENT_NODE) return false;
+        const arg: *const c.pm_block_argument_node_t = @ptrCast(@alignCast(block));
+        const expr = arg.*.expression orelse return false;
+        if (c.PM_NODE_TYPE(expr) != c.PM_SYMBOL_NODE) return false;
+        return std.mem.eql(u8, prism.Prism.unwrapSymbol(@ptrCast(@alignCast(expr))), "fileno");
     }
 
     fn compileSafeNavCall(cc: *Compiler, scope: *Scope, node: *const c.pm_call_node_t, recv_op: *Insn, is_self_call: bool) !*Insn {

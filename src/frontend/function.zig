@@ -1345,7 +1345,7 @@ pub const Function = struct {
                     if (!isOwnEnv(in)) continue;
                     const ok = switch (insn.data) {
                         .getlocal => true,
-                        .setlocal => |x| !isOwnEnv(x.value),
+                        .setlocal => |x| !x.keep and !isOwnEnv(x.value),
                         else => false,
                     };
                     if (!ok) return false;

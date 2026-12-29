@@ -503,6 +503,8 @@ pub const Instruction = union(InstructionName) {
         ep: *Insn,
         offset: u16,
         value: *Insn,
+        /// Only there so that the GC finds the value. See `Compiler.keepReceiver`.
+        keep: bool = false,
     },
 
     get_global: struct {

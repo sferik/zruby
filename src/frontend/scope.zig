@@ -726,6 +726,14 @@ pub const Scope = struct {
         }
     }
 
+    /// Store a local that isn't captured in its env slot, where it lives until the frame
+    /// returns. Nothing reads it from there, so the slot counts as stale as before.
+    pub fn pushKeepLocal(self: *Scope, slot: u16, value: *Insn) !void {
+        self.locals_in_env = true;
+        const ep = try self.readVariable(.ep, self.currentBlock());
+        _ = try self.pushInsn(.{ .setlocal = .{ .ep = ep, .offset = slot, .value = value, .keep = true } });
+    }
+
     pub fn envSize(self: *Scope) u16 {
         return if (self.locals_in_env) @intCast(self.locals.len) else 0;
     }

@@ -55,7 +55,7 @@ fn syncOnce(scope: *Scope, order: Numbered) error{OutOfMemory}!bool {
         while (it.next()) |insn| {
             if (insn.alias != null) continue;
             switch (insn.data) {
-                .setlocal => |x| if (x.offset < n and try own.is(x.ep)) f.stores.set(x.offset),
+                .setlocal => |x| if (!x.keep and x.offset < n and try own.is(x.ep)) f.stores.set(x.offset),
                 .getlocal => |x| if (x.offset < n and try own.is(x.ep) and !f.stores.isSet(x.offset)) f.reads.set(x.offset),
                 .makeblock => |m| if (verify.isEscaped(m.ep) and try own.is(m.ep)) {
                     try closureReads(a, m.func, &needs, f);
