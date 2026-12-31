@@ -1,5 +1,5 @@
 exclude :test_brace_lambda_source_location, "must be at the beginning of the block."
 exclude :test_do_lambda_source_location, "must be at the beginning of the block."
-exclude :test_lambda_as_iterator, "[ruby-core:61468] [Bug #9605]."
-exclude :test_location_on_error, "[ruby-core:43314]."
-exclude :test_proc_inside_lambda_toplevel, "pid 30122 exit 1"
+exclude :test_lambda_as_iterator, "[ruby-core:N] [Bug #9605]."
+exclude :test_location_on_error, "[ruby-core:N]."
+exclude :test_proc_inside_lambda_toplevel, "pid exit 1"

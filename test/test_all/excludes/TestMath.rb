@@ -1,1 +1,1 @@
-exclude :test_log, "Expected |0.0027272727272727275 - -20.096153846153847| (20.09888111888112) to be <= 1.14233409056..."
+exclude :test_log, "Expected |0.N - -20.N| (20.N) to be <= 1.Ne-12."

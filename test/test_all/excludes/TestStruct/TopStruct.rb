@@ -1,5 +1,5 @@
-exclude :test_aref, "Exception(IndexError) with message matches to /offset 4611686018427387904\\b/."
-exclude :test_aset, "Exception(IndexError) with message matches to /offset 4611686018427387904\\b/."
+exclude :test_aref, "Exception(IndexError) with message matches to /offset N\\b/."
+exclude :test_aset, "Exception(IndexError) with message matches to /offset N\\b/."
 exclude :test_larger_than_largest_pool, "NameError: uninitialized constant GC::INTERNAL_CONSTANTS"
 exclude :test_named_structs_are_not_rooted, "NoMethodError: undefined method 'split' for nil"
 exclude :test_nonascii, "NameError: identifier Résumé needs to be constant"

@@ -56,13 +56,16 @@ class Harness
   def run(file, excludes_dir)
     output, finished = Dir.mktmpdir("zruby-test-all") { |dir| capture(file, excludes_dir, dir) }
     # The ` = ` comes once a test is over, so the one that's still running lacks it.
-    ran = output.scan(/^\[ *\d+\/\d+\] (\S+#.+?)(?: = .*)?$/).flatten
+    tests = output.scan(/^\[ *\d+\/\d+\] (\S+#.+?)( = .*)?$/)
+    ran = tests.map(&:first)
+    stuck = ran.last if tests.any? && tests.last[1].nil?
     failures = output.scan(/^ +\d+\) (?:Failure|Error|Timeout):\n(\S+#.+?)(?: \[.*\])?:\n(.*)$/).to_h
-    if output.match?(/^\d+ tests, \d+ assertions, /)
-      Result.new(:finished, failures, ran, nil, output)
-    else
-      Result.new(finished ? :crashed : :timed_out, failures, ran, ran.last, output)
-    end
+    status =
+      if !finished then :timed_out
+      elsif output.match?(/^\d+ tests, \d+ assertions, /) then :finished
+      else :crashed
+      end
+    Result.new(status, failures, ran, status == :finished ? nil : stuck, output)
   end
 
   private
@@ -146,7 +149,8 @@ module Excludes
       escaped = Regexp.escape(path)
       reason = reason.gsub(Regexp.union(escaped.gsub("/", "\\/"), escaped, path), short)
     end
-    reason = reason.gsub(/0x\h+/, "0x").gsub(/\d{8}\\?-\d+\\?-\w+/, "*").gsub(/\bpid \d+/, "pid").strip
+    reason = reason.gsub(/0x\h+/, "0x").gsub(/\d{8}\\?-\d+\\?-\w+/, "*").gsub(/\bpid \d+|\b\d+(?=, #<Process::Status)/, "pid")
+    reason = reason.gsub(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[.\d]*( [-+]\d{4})?/, "TIME").gsub(/\d{5,}/, "N").strip
     reason.length > 100 ? "#{reason[0, 97]}..." : reason
   end
 end

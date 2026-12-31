@@ -2,4 +2,4 @@ exclude :test_dregexp, "SyntaxError: (eval at ./test/cruby/test/ruby/test_litera
 exclude :test_hash_literal_frozen, "NoMethodError: undefined method 'each_object' for module ObjectSpace"
 exclude :test_hash_value_omission, "SyntaxError: (eval at ./test/cruby/test/ruby/test_literal.rb:553):1: syntax errors found"
 exclude :test_string, "SyntaxError: (eval at ./test/cruby/test/ruby/test_literal.rb:88):1: syntax errors found"
-exclude :test_symbol_list, "pid 30172 exit 1"
+exclude :test_symbol_list, "pid exit 1"

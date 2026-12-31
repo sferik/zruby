@@ -8,4 +8,4 @@ exclude :test_redefinition_mismatch, "Exception(TypeError) with message matches 
 exclude :test_safe_multi_ractor_singleton_class_access, "assert_separately failed with error message"
 exclude :test_singleton_class_new, "Exception(TypeError) with message matches to /singleton class/."
 exclude :test_uninitialized, "TypeError expected but nothing was raised."
-exclude :test_visibility_inside_method, "[ruby-core:79751]."
+exclude :test_visibility_inside_method, "[ruby-core:N]."

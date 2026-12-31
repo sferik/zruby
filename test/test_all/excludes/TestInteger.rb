@@ -1,4 +1,4 @@
-exclude :test_Integer, "[ruby-core:43566]."
+exclude :test_Integer, "[ruby-core:N]."
 exclude :test_ceil, "hangs"
 exclude :test_downto, "<[1, 0, -1]> expected but was"
 exclude :test_floor, "hangs"

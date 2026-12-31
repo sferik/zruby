@@ -1,1 +1,1 @@
-exclude :test_dump, "[ruby-core:61677] [Bug #9674]."
+exclude :test_dump, "[ruby-core:N] [Bug #9674]."
