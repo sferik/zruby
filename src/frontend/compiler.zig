@@ -2578,7 +2578,24 @@ pub const Compiler = struct {
             }
         }
 
+        // A splat has to be in a register, so arguments that would push it out of them
+        // go at the front of its Array.
+        if (flags.has_splat and !flags.has_forward and params.items.len >= lir.max_args) {
+            const wide = try self.arrayOf(scope, params.items[0 .. params.items.len - 1]);
+            const concat = comptime primitive.indexOf(&primitive.table, "rb_builtin_ary_concat").?;
+            _ = try scope.pushInvokeBuiltin(concat, "rb_builtin_ary_concat", &.{ wide, params.items[params.items.len - 1] });
+            params.clearRetainingCapacity();
+            try params.append(self.allocator, wide);
+        }
+
         return params;
+    }
+
+    /// A new Array of values that are already compiled.
+    fn arrayOf(_: *Compiler, scope: *Scope, values: []const *Insn) !*Insn {
+        const array = try scope.pushNewArray(try scope.pushLoadi(values.len));
+        for (values, 0..) |value, i| try scope.pushAset(array, try scope.pushLoadi(i), value);
+        return array;
     }
 
     fn compileKeywordArguments(
@@ -2913,6 +2930,13 @@ pub const Compiler = struct {
                         kwsplat = true;
                     }
                     try params.append(cc.allocator, (try cc.compileNode(scope, arg)));
+                }
+                // `invokeblock` only takes registers, so more than they hold go as a splat.
+                if (params.items.len >= lir.max_args) {
+                    const wide = try cc.arrayOf(scope, params.items);
+                    params.clearRetainingCapacity();
+                    try params.append(cc.allocator, wide);
+                    splat = true;
                 }
             }
         }
@@ -7867,11 +7891,7 @@ pub const Compiler = struct {
                 try cc.assignTarget(scope, target, v, &preps);
             }
 
-            const array = try scope.pushNewArray(try scope.pushLoadi(temps.items.len));
-            for (temps.items, 0..) |t, i| {
-                try scope.pushAset(array, try scope.pushLoadi(i), t);
-            }
-            return array;
+            return try cc.arrayOf(scope, temps.items);
         }
 
         // Dynamic: a single-expression RHS (`b, c, d = a`), or anything with a splat

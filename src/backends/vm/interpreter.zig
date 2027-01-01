@@ -3554,36 +3554,35 @@ pub const VM = struct {
 
     noinline fn invokeBlockSlow(self: *VM, x: InvokeBlock, bar: Arity, lambda: bool, fp: usize, sp_in: usize, pc: usize) RtError!FrameState {
         const regs = &self.ec.regs;
-        var sp = sp_in;
-        var given: usize = x.argc - 1;
+        var cc: CallConv = .{ .vm = self, .base_sp = sp_in, .sp = sp_in, .given = x.argc - 1 };
 
         if (x.splat == 1) {
-            const lead = given - 1;
-            const items = regs[lir.arg(@intCast(given))].cast(RArray).slice();
-            if (lead + items.len + 1 > lir.max_args) {
-                return self.rt.raisef(self.rt.eNotImplementedError, "a `yield` splat wider than {d} arguments is not supported yet", .{lir.max_args - 1});
-            }
-            var staged: [lir.max_args]Value = undefined;
-            for (items, 0..) |item, i| staged[i] = item;
-            for (staged[0..items.len], 0..) |item, i| regs[lir.arg(@intCast(lead + i + 1))] = item;
-            given = lead + items.len;
+            const lead = cc.given - 1;
+            const items = regs[lir.arg(@intCast(cc.given))].cast(RArray).slice();
+            const total = lead + items.len;
+            if (total + 1 > FrameCall.max_argc or sp_in + CallConv.overflowFor(total) + 1 > self.ec.stack.len) return self.overflow();
+            // What doesn't fit in registers goes on the stack. The site has no
+            // `dropargs`, so `leave` pops it.
+            try cc.setCalleeSlots(total);
+            for (items, lead..) |item, i| cc.set(i, item);
+            cc.given = @intCast(total);
         }
 
         const kw_callee = hasKeywordTail(bar) or bar.keywords() > 0;
         var yield_kwsplat = x.kwsplat == 1;
-        if (yield_kwsplat and given > 0) {
-            const last_val = regs[lir.arg(@intCast(given))];
+        if (yield_kwsplat and cc.given > 0) {
+            const last_val = cc.get(cc.given - 1);
             if (!last_val.isHash()) {
                 return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
             }
             if (!kw_callee and last_val.cast(RHash).size() == 0) {
-                given -= 1;
+                cc.dropTrailingArg();
                 yield_kwsplat = false;
             }
         }
 
         if (x.pair == 1 and (lambda or bar.packs or !bar.takesPairApart())) {
-            std.debug.assert(given == 2);
+            std.debug.assert(cc.given == 2);
             const scope = self.rt.newScope();
             defer scope.release();
             const key = scope.holdRef(regs[lir.arg(1)]);
@@ -3592,12 +3591,12 @@ pub const VM = struct {
             assoc.ptr().pushPresized(self.rt.heap, key.get());
             assoc.ptr().pushPresized(self.rt.heap, value.get());
             regs[lir.arg(1)] = assoc.get();
-            given = 1;
+            cc.given = 1;
         }
 
-        self.ec.sp = sp;
-        const bound = try self.bindBlockArgs(sp, sp, regs[lir.blk_transfer], lambda, given, yield_kwsplat);
-        sp = bound.sp;
+        self.ec.sp = cc.sp;
+        const bound = try self.bindBlockArgs(cc.base_sp, cc.sp, regs[lir.blk_transfer], lambda, cc.given, yield_kwsplat);
+        const sp = bound.sp;
 
         const blk = regs[lir.blk_transfer];
         const fc: FrameCall = .{
