@@ -2996,7 +2996,21 @@ pub const Compiler = struct {
             c.PM_CONSTANT_PATH_NODE => @as(*const c.pm_constant_path_node_t, @ptrCast(@alignCast(value))).*.parent,
             else => return false,
         } orelse return false;
-        return staticDefined(recv) == null;
+        return switch (definedOperand(recv).*.type) {
+            c.PM_FALSE_NODE,
+            c.PM_FLOAT_NODE,
+            c.PM_INTEGER_NODE,
+            c.PM_IT_LOCAL_VARIABLE_READ_NODE,
+            c.PM_LAMBDA_NODE,
+            c.PM_LOCAL_VARIABLE_READ_NODE,
+            c.PM_NIL_NODE,
+            c.PM_SELF_NODE,
+            c.PM_STRING_NODE,
+            c.PM_SYMBOL_NODE,
+            c.PM_TRUE_NODE,
+            => false,
+            else => true,
+        };
     }
 
     /// `defined?(a(1).b)` and `defined?(A::B)`: anything the receiver raises makes the answer nil.
@@ -3096,13 +3110,8 @@ pub const Compiler = struct {
             },
             c.PM_CALL_NODE => blk: {
                 const call: *const c.pm_call_node_t = @ptrCast(@alignCast(value));
-                if (call.*.block != null) return cc.notImplemented(@ptrCast(value), null);
-                // CRuby checks the arguments before the receiver.
-                if (call.*.arguments) |argnode| {
-                    for (argnode.*.arguments.nodes[0..argnode.*.arguments.size]) |arg| {
-                        try cc.definedPrecheck(scope, arg, exits);
-                    }
-                }
+                // CRuby checks the arguments before the receiver, and ignores a `&block`.
+                if (call.*.arguments) |argnode| try cc.definedPrecheckList(scope, &argnode.*.arguments, exits);
                 // Only a receiverless call may reach a private method; unlike a call,
                 // `defined?(self.foo)` does not.
                 const recv_node = call.*.receiver orelse {
@@ -3158,6 +3167,10 @@ pub const Compiler = struct {
             c.PM_KEYWORD_HASH_NODE => &@as(*const c.pm_keyword_hash_node_t, @ptrCast(@alignCast(node))).*.elements,
             else => unreachable,
         };
+        try cc.definedPrecheckList(scope, list, exits);
+    }
+
+    fn definedPrecheckList(cc: *Compiler, scope: *Scope, list: *const c.pm_node_list_t, exits: *DefinedExits) error{ NotImplementedError, OutOfMemory, SyntaxError, TypeError, UninitializedEnvSlot }!void {
         if (list.*.size == 0) return;
         for (list.*.nodes[0..list.*.size]) |e| switch (e.*.type) {
             c.PM_SPLAT_NODE => if (@as(*const c.pm_splat_node_t, @ptrCast(@alignCast(e))).*.expression) |inner| try cc.definedPrecheck(scope, inner, exits),
@@ -3244,6 +3257,11 @@ pub const Compiler = struct {
             c.PM_LOCAL_VARIABLE_WRITE_NODE,
             c.PM_MULTI_WRITE_NODE,
             => "assignment",
+            // With a block, a call is an expression, whether or not the method is defined.
+            c.PM_CALL_NODE => blk: {
+                const block = @as(*const c.pm_call_node_t, @ptrCast(@alignCast(node))).*.block orelse break :blk null;
+                break :blk if (c.PM_NODE_TYPE(block) == c.PM_BLOCK_NODE) "expression" else null;
+            },
             c.PM_ALIAS_GLOBAL_VARIABLE_NODE,
             c.PM_ALIAS_METHOD_NODE,
             c.PM_AND_NODE,
@@ -3256,6 +3274,7 @@ pub const Compiler = struct {
             c.PM_FLIP_FLOP_NODE,
             c.PM_FLOAT_NODE,
             c.PM_FOR_NODE,
+            c.PM_FORWARDING_ARGUMENTS_NODE,
             c.PM_IF_NODE,
             c.PM_IMAGINARY_NODE,
             c.PM_INTEGER_NODE,
