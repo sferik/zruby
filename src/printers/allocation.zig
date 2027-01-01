@@ -118,9 +118,14 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
 
     // Columns must fit both the widest value id and the widest `rN` header.
     var col_w = 1 + idLen(width - 1);
-    for (intervals) |iv| {
-        if (iv.assigned == null) continue;
-        col_w = @max(col_w, idLen(iv.instruction_id));
+    for (intervals) |*iv| {
+        if (iv.split_children.items.len > 0) {
+            for (iv.split_children.items) |c| {
+                if (c.assigned != null) col_w = @max(col_w, idLen(c.instruction_id));
+            }
+        } else if (iv.assigned != null) {
+            col_w = @max(col_w, idLen(iv.instruction_id));
+        }
     }
 
     // Header row: register names on top of each column.

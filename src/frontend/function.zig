@@ -194,7 +194,7 @@ pub const Interval = struct {
 
         const parent = self.splitParent();
         child.split_parent = parent;
-        child.hint = parent.assigned;
+        child.hint = self.assigned orelse self.hint;
 
         var idx: usize = 0;
         while (idx < self.ranges.items.len and self.ranges.items[idx].to <= split_pos) : (idx += 1) {}
@@ -208,8 +208,9 @@ pub const Interval = struct {
             try child.ranges.appendSlice(mem, self.ranges.items[idx..]);
         }
 
+        const child_start = child.ranges.items[0].from;
         var u_idx: usize = 0;
-        while (u_idx < self.uses.items.len and self.uses.items[u_idx].pos < split_pos) : (u_idx += 1) {}
+        while (u_idx < self.uses.items.len and self.uses.items[u_idx].pos < child_start) : (u_idx += 1) {}
         try child.uses.appendSlice(mem, self.uses.items[u_idx..]);
 
         if (parent.split_children.items.len == 0) {

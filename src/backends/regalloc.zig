@@ -1227,6 +1227,37 @@ test "Interval.split partitions ranges and uses and keeps split_children sorted"
     try testing.expectEqual(tail, parent.childAt(30, .use));
 }
 
+test "Interval.split keeps endpoint use on prefix across a hole and preserves assigned hint" {
+    const mem = testing.allocator;
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{ .{ .from = 4, .to = 14 }, .{ .from = 20, .to = 30 } }, .uses = &.{ 4, 14, 24 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    const parent = &intervals[0];
+    // Split at the exact end of the first range (start of the hole).
+    const after_hole = try parent.split(mem, 14);
+    defer {
+        after_hole.deinit(mem);
+        mem.destroy(after_hole);
+    }
+
+    try testing.expectEqual(parent, parent.childAt(14, .use));
+    try testing.expectEqual(2, parent.uses.items.len);
+    try testing.expectEqual(14, parent.uses.items[1].pos);
+    try testing.expectEqual(1, after_hole.uses.items.len);
+    try testing.expectEqual(24, after_hole.uses.items[0].pos);
+
+    // Splitting an assigned child preserves its current register as the new child's hint.
+    after_hole.assigned = 3;
+    const tail = try after_hole.split(mem, 24);
+    defer {
+        tail.deinit(mem);
+        mem.destroy(tail);
+    }
+    try testing.expectEqual(@as(?usize, 3), tail.hint);
+}
+
 fn expectValidSplitAllocation(mem: std.mem.Allocator, intervals: []Interval, fixed: []const Interval) !void {
     var pieces: std.ArrayList(*Interval) = .empty;
     defer pieces.deinit(mem);

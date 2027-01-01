@@ -755,6 +755,7 @@ pub const LirBlock = struct {
     succs: std.ArrayList(u32) = .empty,
     catch_handler: ?u32 = null,
     is_ensure_pad: bool = false,
+    is_stub: bool = false,
     insns: std.ArrayList(VLirInsn) = .empty,
     origins: std.ArrayList(OriginId) = .empty,
 
@@ -871,7 +872,7 @@ pub const VLirFunction = struct {
                     head[s.name] = copies;
                 } else {
                     const id: u32 = @intCast(blocks.items.len);
-                    try blocks.append(mem, .{ .id = id });
+                    try blocks.append(mem, .{ .id = id, .is_stub = true });
                     try stubs.append(mem, .{
                         .from = @intCast(p.name),
                         .to = @intCast(s.name),
@@ -1048,10 +1049,11 @@ pub const VLirFunction = struct {
         defer work.deinit(mem);
 
         for (self.blocks) |*header| {
+            if (header.is_stub) continue;
             const h = header.id;
             work.clearRetainingCapacity();
             for (header.preds.items) |p| {
-                if (p >= h) try work.append(mem, p);
+                if (self.effectiveBlockOrder(p) >= h) try work.append(mem, p);
             }
             if (work.items.len == 0) continue;
 
@@ -1063,7 +1065,7 @@ pub const VLirFunction = struct {
                 if (visited.isSet(cur)) continue;
                 visited.set(cur);
                 for (self.blocks[cur].preds.items) |pred| {
-                    if (pred >= h and !visited.isSet(pred)) try work.append(mem, pred);
+                    if (self.effectiveBlockOrder(pred) >= h and !visited.isSet(pred)) try work.append(mem, pred);
                 }
             }
             var it = visited.iterator(.{});
@@ -1071,6 +1073,14 @@ pub const VLirFunction = struct {
         }
 
         return bounds;
+    }
+
+    // Critical-edge stubs are appended after the RPO blocks; order each stub by its
+    // unique predecessor so acyclic stub->successor edges don't look like back-edges.
+    fn effectiveBlockOrder(self: *const VLirFunction, block_id: u32) u32 {
+        const b = &self.blocks[block_id];
+        if (b.is_stub and b.preds.items.len > 0) return b.preds.items[0];
+        return block_id;
     }
 
     pub fn buildIntervals(
@@ -4653,6 +4663,36 @@ test "compile splits a critical edge into a stub" {
 
     try std.testing.expect(stub > 0);
     try std.testing.expectEqual(insns.len, i + 1);
+}
+
+test "blockBounds does not treat acyclic critical-edge stubs as back-edges" {
+    const allocator = std.testing.allocator;
+
+    const outer_cfg = try function_mod.compileScope(allocator, "test",
+        \\ def foo a, b
+        \\   x = a && b
+        \\   bar x
+        \\ end
+    );
+    defer outer_cfg.deinit();
+    const cfg = outer_cfg.children[0];
+    try cfg.dropGuards();
+    try cfg.duplicateReturns();
+
+    var vlir = try VLirFunction.fromHir(allocator, cfg);
+    defer vlir.deinit(allocator);
+
+    var saw_stub = false;
+    for (vlir.blocks) |b| {
+        if (b.is_stub) saw_stub = true;
+    }
+    try std.testing.expect(saw_stub);
+
+    const bounds = try vlir.blockBounds(allocator);
+    defer allocator.free(bounds);
+    for (bounds) |b| {
+        try std.testing.expectEqual(@as(u32, 0), b.loop_depth);
+    }
 }
 
 test "verify rejects a pop that disagrees with its pushregs" {
