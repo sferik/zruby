@@ -118,9 +118,10 @@ pub fn primAset(rt: *Runtime, recv: Value, i: Value, value: Value) Error!Value {
 }
 
 /// `Primitive.rb_struct_fill(s, values)`: set every member, the ones past the end of
-/// `values` to nil. The caller has checked that there aren't too many.
+/// `values` to nil. This can't raise, so the caller has checked that `s` is a struct that
+/// isn't frozen, and that there aren't too many values.
 pub fn primFill(rt: *Runtime, recv: Value, values: Value) Error!Value {
-    if (!recv.isLayout(.struct_)) return rt.raisef(rt.eTypeError, "{s} is not a struct", .{rt.nameOfClassOf(recv)});
+    std.debug.assert(recv.isLayout(.struct_));
     const given = values.cast(RArray).slice();
     for (recv.cast(RStruct).values(), 0..) |*slot, i| {
         rt.heap.writeRef(recv, slot, if (i < given.len) given[i] else Value.qnil);

@@ -87,6 +87,8 @@ class Struct
   #: (*untyped, **untyped) -> nil
   def initialize *args, **kw
     Primitive.rb_check_frozen(self)
+    len = Primitive.rb_struct_size(self)
+
     keyword_given = !kw.empty?
     args << kw if keyword_given
 
@@ -114,7 +116,7 @@ class Struct
       end
       raise ArgumentError, "unknown keywords: #{unknown.join(", ")}" unless unknown.empty?
     else
-      raise ArgumentError, "struct size differs" if args.size > Primitive.rb_struct_size(self)
+      raise ArgumentError, "struct size differs" if args.size > len
       Primitive.rb_struct_fill(self, args)
     end
     nil
