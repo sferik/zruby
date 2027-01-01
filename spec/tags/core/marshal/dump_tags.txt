@@ -23,6 +23,3 @@ fails:Marshal.dump with an Exception dumps the cause for the exception
 fails:Marshal.dump with an object responding to #_dump Core library classes with #_dump returning a String with instance variables indexes instance variables and then a Time object itself
 fails:Marshal.dump with an object responding to #_dump dumps the String in multibyte encoding
 fails:Marshal.dump with an object responding to #_dump dumps the String in non US-ASCII and non UTF-8 encoding
-fails:Marshal.dump with an object responding to #_dump dumps the String returned by #_dump
-fails:Marshal.dump with an object responding to #_dump ignores overridden name method
-fails:Marshal.dump with an object responding to #_dump uses object links for objects repeatedly dumped
