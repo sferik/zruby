@@ -5,6 +5,21 @@ const Interval = @import("../frontend/function.zig").Interval;
 const FreeReg = union(enum) {
     failed, // couldn't allocate
     assigned, // success
+    assigned_split_before: u64, // register available only until this position
+};
+
+pub const ScanResult = struct {
+    spill_slots: u64,
+    /// Split children created during the scan (parents stay in `intervals`).
+    children: []*Interval,
+
+    pub fn deinit(self: *ScanResult, mem: std.mem.Allocator) void {
+        for (self.children) |child| {
+            child.deinit(mem);
+            mem.destroy(child);
+        }
+        mem.free(self.children);
+    }
 };
 
 fn startOrder(_: void, a: *Interval, b: *Interval) std.math.Order {
@@ -31,201 +46,523 @@ pub fn buildUnhandled(mem: std.mem.Allocator, intervals: []Interval) !UnhandledQ
     return unhandled;
 }
 
-/// Wimmer Figure 2: the main linear scan loop.
+/// Wimmer Figure 2: the main linear scan loop (without interval splitting).
 ///
 /// `fixed` holds per-physical-register blocked ranges (indexed by register, with
 /// `assigned == reg`). Entries beyond `num_regs` or with no ranges are ignored.
 /// Returns the number of spill slots allocated.
 pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, fixed: []const Interval, num_regs: usize) !u64 {
-    var unhandled = try buildUnhandled(mem, intervals);
-    defer unhandled.deinit(mem);
+    var walker = try Walker.init(mem, intervals, fixed, num_regs, false);
+    defer walker.deinit();
+    var res = try walker.walk();
+    std.debug.assert(res.children.len == 0);
+    res.deinit(mem);
+    return res.spill_slots;
+}
 
-    var active: std.ArrayList(*Interval) = .empty;
-    defer active.deinit(mem);
+/// Wimmer Figure 2 with interval splitting enabled (Figures 4 & 5).
+///
+/// Caller owns the returned `ScanResult` and must `deinit` it after rewriting / `computeSaves`.
+pub fn linearScanSplit(
+    mem: std.mem.Allocator,
+    intervals: []Interval,
+    fixed: []const Interval,
+    num_regs: usize,
+) !ScanResult {
+    var walker = try Walker.init(mem, intervals, fixed, num_regs, true);
+    defer walker.deinit();
+    return walker.walk();
+}
 
-    var inactive: std.ArrayList(*Interval) = .empty; // lifetime hole
-    defer inactive.deinit(mem);
+/// Odd position immediately before `pos` (Wimmer §2.5: instructions are even,
+/// mid-block split moves sit on odd slots between them).
+fn snapSplitPos(pos: u64) u64 {
+    return (pos - 1) | 1;
+}
 
-    var active_fixed: std.ArrayList(*const Interval) = .empty;
-    defer active_fixed.deinit(mem);
+fn canSplitBefore(start: u64, limit: u64) bool {
+    return limit > start and snapSplitPos(limit) > start;
+}
 
-    var inactive_fixed: std.ArrayList(*const Interval) = .empty;
-    defer inactive_fixed.deinit(mem);
+const Blocked = union(enum) {
+    spill_current,
+    spill_blockers: usize,
+};
 
-    const fixed_limit = @min(fixed.len, num_regs);
-    for (fixed[0..fixed_limit], 0..) |*f, r| {
-        if (f.ranges.items.len == 0) continue;
-        std.debug.assert(f.assigned.? == r);
-        try inactive_fixed.append(mem, f);
+const Walker = struct {
+    mem: std.mem.Allocator,
+    unhandled: UnhandledQueue,
+    children: std.ArrayList(*Interval) = .empty,
+    active: std.ArrayList(*Interval) = .empty,
+    inactive: std.ArrayList(*Interval) = .empty, // lifetime hole
+    active_fixed: std.ArrayList(*const Interval) = .empty,
+    inactive_fixed: std.ArrayList(*const Interval) = .empty,
+    // The paper's `freeUntilPos`, `nextUsePos`, and `blockPos`: one slot per
+    // physical register, refilled at every allocation so Figures 4 and 5 stay
+    // allocation-free.
+    free_until_pos: []u64,
+    next_use_pos: []u64,
+    block_pos: []u64,
+    // Wimmer reuses stack slots whose lifetimes are disjoint; handing out a
+    // fresh one per split family is correct, just wasteful, and slot coloring
+    // is its own pass.
+    next_spill_slot: u64 = 0,
+    enable_splitting: bool,
+
+    fn init(
+        mem: std.mem.Allocator,
+        intervals: []Interval,
+        fixed: []const Interval,
+        num_regs: usize,
+        enable_splitting: bool,
+    ) !Walker {
+        var unhandled = try buildUnhandled(mem, intervals);
+        errdefer unhandled.deinit(mem);
+
+        var inactive_fixed: std.ArrayList(*const Interval) = .empty;
+        errdefer inactive_fixed.deinit(mem);
+        const fixed_limit = @min(fixed.len, num_regs);
+        for (fixed[0..fixed_limit], 0..) |*f, r| {
+            if (f.ranges.items.len == 0) continue;
+            std.debug.assert(f.assigned.? == r);
+            try inactive_fixed.append(mem, f);
+        }
+
+        const free_until_pos = try mem.alloc(u64, num_regs);
+        errdefer mem.free(free_until_pos);
+        const next_use_pos = try mem.alloc(u64, num_regs);
+        errdefer mem.free(next_use_pos);
+        const block_pos = try mem.alloc(u64, num_regs);
+        errdefer mem.free(block_pos);
+
+        return .{
+            .mem = mem,
+            .unhandled = unhandled,
+            .inactive_fixed = inactive_fixed,
+            .free_until_pos = free_until_pos,
+            .next_use_pos = next_use_pos,
+            .block_pos = block_pos,
+            .enable_splitting = enable_splitting,
+        };
     }
 
-    // The paper's `freeUntilPos`: one slot per physical register, refilled at
-    // every allocation. Allocated once here so Figure 4 stays allocation-free.
-    const free_until_pos = try mem.alloc(u64, num_regs);
-    defer mem.free(free_until_pos);
+    fn deinit(self: *Walker) void {
+        self.unhandled.deinit(self.mem);
+        for (self.children.items) |child| {
+            child.deinit(self.mem);
+            self.mem.destroy(child);
+        }
+        self.children.deinit(self.mem);
+        self.active.deinit(self.mem);
+        self.inactive.deinit(self.mem);
+        self.active_fixed.deinit(self.mem);
+        self.inactive_fixed.deinit(self.mem);
+        self.mem.free(self.free_until_pos);
+        self.mem.free(self.next_use_pos);
+        self.mem.free(self.block_pos);
+    }
 
-    // The paper's `nextUsePos` and `blockPos`, same deal for Figure 5.
-    const next_use_pos = try mem.alloc(u64, num_regs);
-    defer mem.free(next_use_pos);
+    fn assignSpillSlot(self: *Walker, iv: *Interval) void {
+        const parent = iv.splitParent();
+        const slot = parent.canonical_spill_slot orelse blk: {
+            const s = self.next_spill_slot;
+            self.next_spill_slot += 1;
+            parent.canonical_spill_slot = s;
+            break :blk s;
+        };
+        iv.setSpillSlot(slot);
+    }
 
-    const block_pos = try mem.alloc(u64, num_regs);
-    defer mem.free(block_pos);
+    fn splitChild(self: *Walker, iv: *Interval, split_pos: u64) !*Interval {
+        try self.children.ensureUnusedCapacity(self.mem, 1);
+        const child = try iv.split(self.mem, split_pos);
+        self.children.appendAssumeCapacity(child);
+        return child;
+    }
 
-    // Wimmer reuses stack slots whose lifetimes are disjoint; handing out a
-    // fresh one per spill is correct, just wasteful, and slot coloring is its own
-    // pass. With splitting off an interval spills at most once, so a counter is
-    // all this needs.
-    var next_spill_slot: u64 = 0;
+    fn splitBefore(self: *Walker, iv: *Interval, limit: u64) !?*Interval {
+        const opt = snapSplitPos(@min(limit, iv.end()));
+        if (opt <= iv.start() or opt >= iv.end()) return null;
+        const child = try self.splitChild(iv, opt);
+        try self.unhandled.push(self.mem, child);
+        return child;
+    }
 
-    // while unhandled != {}
-    //   current = pick and remove first interval from unhandled
-    while (unhandled.pop()) |current| {
+    /// Split an evicted active interval at `position`: re-queue any tail before
+    /// its next use after `position`, and spill the remainder from
+    /// `snapSplitPos(position)` (or spill whole if unused before `position`).
+    fn splitForSpilling(self: *Walker, it: *Interval, position: u64) !void {
+        for (it.uses.items) |u| {
+            if (u.pos > position and canSplitBefore(position, u.pos)) {
+                _ = try self.splitBefore(it, u.pos);
+                break;
+            }
+        }
+
+        if (it.prevUseBefore(position) != null) {
+            const opt = snapSplitPos(position);
+            if (opt > it.start() and opt < it.end()) {
+                const spilled_part = try self.splitChild(it, opt);
+                self.assignSpillSlot(spilled_part);
+                it.state = .handled;
+                return;
+            }
+        }
+        self.assignSpillSlot(it);
+    }
+
+    fn walk(self: *Walker) !ScanResult {
+        // while unhandled != {}
+        //   current = pick and remove first interval from unhandled
+        while (self.unhandled.pop()) |current| {
+            const position = current.start();
+
+            // Check for intervals in active that are handled or inactive
+            const prev_inactive_len = self.inactive.items.len;
+            var i = self.active.items.len;
+            while (i > 0) {
+                i -= 1;
+                const it = self.active.items[i];
+                // if it ends before position then
+                if (it.endsBefore(position)) {
+                    // move it from active to handled
+                    _ = self.active.swapRemove(i);
+                    it.state = .handled;
+                    // else if it does not cover position then
+                } else if (!it.covers(position)) {
+                    // move it from active to inactive
+                    _ = self.active.swapRemove(i);
+                    it.state = .inactive;
+                    try self.inactive.append(self.mem, it);
+                }
+            }
+
+            // Check for intervals in inactive that are handled or active
+            i = prev_inactive_len;
+            while (i > 0) {
+                i -= 1;
+                const it = self.inactive.items[i];
+                // if it ends before position then
+                if (it.endsBefore(position)) {
+                    // move it from inactive to handled
+                    _ = self.inactive.swapRemove(i);
+                    it.state = .handled;
+                } else if (it.covers(position)) {
+                    // move it from inactive to active
+                    _ = self.inactive.swapRemove(i);
+                    it.state = .active;
+                    try self.active.append(self.mem, it);
+                }
+            }
+
+            const prev_inactive_fixed_len = self.inactive_fixed.items.len;
+            i = self.active_fixed.items.len;
+            while (i > 0) {
+                i -= 1;
+                const it = self.active_fixed.items[i];
+                if (it.endsBefore(position)) {
+                    _ = self.active_fixed.swapRemove(i);
+                } else if (!it.covers(position)) {
+                    _ = self.active_fixed.swapRemove(i);
+                    try self.inactive_fixed.append(self.mem, it);
+                }
+            }
+
+            i = prev_inactive_fixed_len;
+            while (i > 0) {
+                i -= 1;
+                const it = self.inactive_fixed.items[i];
+                if (it.endsBefore(position)) {
+                    _ = self.inactive_fixed.swapRemove(i);
+                } else if (it.covers(position)) {
+                    _ = self.inactive_fixed.swapRemove(i);
+                    try self.active_fixed.append(self.mem, it);
+                }
+            }
+
+            // A value a landing pad reads has to be in memory whatever the pressure
+            // is, so it never competes for a register. Before Figure 4, not inside
+            // it: this is not a spill decision, it is a location the pad requires.
+            if (current.must_spill) {
+                self.assignSpillSlot(current);
+                continue;
+            }
+
+            // find a register for current
+            // TRYALLOCATEFREEREG
+            // If allocation fails, then allocateblockedreg
+            switch (self.tryAllocateFreeReg(current)) {
+                .assigned => {}, // success
+                .assigned_split_before => |limit| {
+                    const child = try self.splitBefore(current, limit);
+                    std.debug.assert(child != null);
+                },
+                .failed => switch (self.allocateBlockedReg(current)) {
+                    // "assign spill slot to current": every other interval is needed
+                    // sooner, so current is the cheapest thing to leave in memory. It
+                    // never enters active — the `current.assigned` check below skips
+                    // it, since it has no register to hold.
+                    .spill_current => {
+                        self.assignSpillSlot(current);
+                        if (self.enable_splitting) {
+                            for (current.uses.items) |u| {
+                                if (canSplitBefore(current.start(), u.pos)) {
+                                    _ = try self.splitBefore(current, u.pos);
+                                    break;
+                                }
+                            }
+                        }
+                    },
+
+                    // Take reg away from whoever is holding it.
+                    .spill_blockers => |reg| {
+                        var blockers: usize = 0;
+                        var split_for_fixed = false;
+
+                        current.assigned = reg;
+
+                        // Figure 5: if current intersects with the fixed interval
+                        // for reg then split current before this intersection.
+                        if (self.enable_splitting and !current.endsBefore(self.block_pos[reg])) {
+                            const child = try self.splitBefore(current, self.block_pos[reg]);
+                            std.debug.assert(child != null);
+                            split_for_fixed = true;
+                        }
+
+                        // "split active interval for reg at position". At most one
+                        // active interval holds reg — both figures assert that — so
+                        // this stops at the first hit, which also keeps the
+                        // swapRemove from disturbing the walk.
+                        for (self.active.items, 0..) |it, idx| {
+                            if (it.assigned.? != reg) continue;
+                            _ = self.active.swapRemove(idx);
+                            if (self.enable_splitting) {
+                                try self.splitForSpilling(it, position);
+                            } else {
+                                self.assignSpillSlot(it);
+                            }
+                            blockers += 1;
+                            break;
+                        }
+
+                        // "split any inactive interval for reg at the end of its
+                        // lifetime hole". Several inactive intervals can share reg,
+                        // and only the ones overlapping current are in the way — the
+                        // rest keep it, which is the whole point of holes. Walked
+                        // backwards because swapRemove moves the tail down.
+                        var j = self.inactive.items.len;
+                        while (j > 0) {
+                            j -= 1;
+                            const it = self.inactive.items[j];
+                            if (it.assigned.? != reg) continue;
+                            if (it.nextIntersection(current) == null) continue;
+                            _ = self.inactive.swapRemove(j);
+                            if (self.enable_splitting) {
+                                // `it` is in a lifetime hole at `position`: split at
+                                // `position` so the pre-hole prefix keeps `reg` and
+                                // the post-hole tail gets a fresh chance in unhandled.
+                                const tail = try self.splitChild(it, position);
+                                it.state = .handled;
+                                try self.unhandled.push(self.mem, tail);
+                            } else {
+                                self.assignSpillSlot(it);
+                            }
+                            blockers += 1;
+                        }
+
+                        // Figure 4 only fails once every register is blocked by a
+                        // normal or fixed interval.
+                        std.debug.assert(blockers > 0 or split_for_fixed);
+                    },
+                },
+            }
+
+            if (current.assigned) |_| {
+                current.state = .active;
+                try self.active.append(self.mem, current);
+            }
+        }
+
+        return .{
+            .spill_slots = self.next_spill_slot,
+            .children = try self.children.toOwnedSlice(self.mem),
+        };
+    }
+
+    /// Wimmer Figure 4: allocation without spilling.
+    fn tryAllocateFreeReg(self: *Walker, current: *Interval) FreeReg {
+        std.debug.assert(self.free_until_pos.len > 0);
+
+        // set freeUntilPos of all pregs to maxInt
+        @memset(self.free_until_pos, std.math.maxInt(u64));
+
+        // For each interval it in active do
+        for (self.active.items) |it| {
+            std.debug.assert(it.state == .active);
+            std.debug.assert(self.free_until_pos[it.assigned.?] == std.math.maxInt(u64));
+            self.free_until_pos[it.assigned.?] = 0;
+        }
+
+        for (self.active_fixed.items) |it| {
+            const reg = it.assigned.?;
+            std.debug.assert(self.free_until_pos[reg] == std.math.maxInt(u64));
+            self.free_until_pos[reg] = 0;
+        }
+
+        // for each interval it in inactive intersecting with current
+        for (self.inactive.items) |it| {
+            std.debug.assert(it.state == .inactive);
+            const pos = it.nextIntersection(current) orelse continue;
+            const reg = it.assigned.?;
+            // Several inactive intervals can share a reg, we want the first busy one.
+            self.free_until_pos[reg] = @min(self.free_until_pos[reg], pos);
+        }
+
+        const current_end = current.end();
+        for (self.inactive_fixed.items) |it| {
+            const reg = it.assigned.?;
+            if (it.nextIntersection(current)) |pos| {
+                self.free_until_pos[reg] = @min(self.free_until_pos[reg], pos);
+            } else if (it.nextRangeAtOrAfter(current_end)) |pos| {
+                // Even when `current` finishes before the fixed clobber, record when
+                // the register becomes busy so `minFullReg` prefers packing short
+                // intervals into gaps ahead of clobbers.
+                self.free_until_pos[reg] = @min(self.free_until_pos[reg], pos);
+            }
+        }
+
+        // Paper §5.2: take the hinted register before looking for the widest-open one.
+        // A hint past the end of the file is ignored rather than rejected: the hint is
+        // advisory, and the calling convention names argument registers without knowing
+        // how many of them a given scan was told it may hand out.
+        if (current.hint) |h| {
+            if (h < self.free_until_pos.len and current.endsBefore(self.free_until_pos[h])) {
+                current.assigned = h;
+                return .assigned;
+            }
+        }
+
+        // Pick the register that fits the whole interval with the smallest
+        // `free_until_pos` (Graal's `minFullReg`), keeping unclobbered registers free
+        // for intervals that span a fixed clobber. Strict `<` breaks ties to lower reg.
+        var min_full_reg: ?usize = null;
+        for (self.free_until_pos, 0..) |pos, r| {
+            if (!current.endsBefore(pos)) continue;
+            if (min_full_reg == null or pos < self.free_until_pos[min_full_reg.?]) {
+                min_full_reg = r;
+            }
+        }
+
+        // if current ends before freeUntilPos[reg] then
+        //   register available for the whole interval
+        if (min_full_reg) |reg| {
+            current.assigned = reg;
+            return .assigned;
+        }
+
+        // else register available for the first part of the interval
+        //   split current before freeUntilPos[reg]
+        if (self.enable_splitting) {
+            // Graal `LinearScanWalker.allocFreeRegister`: require a split child to
+            // get at least two instructions of register life to avoid thrashing.
+            const min_partial = current.start() + 1 + (if (current.isSplitChild()) @as(u64, 2) else 0);
+            if (current.hint) |h| {
+                if (h < self.free_until_pos.len and self.free_until_pos[h] > min_partial and
+                    canSplitBefore(current.start(), self.free_until_pos[h]))
+                {
+                    current.assigned = h;
+                    return .{ .assigned_split_before = self.free_until_pos[h] };
+                }
+            }
+            var max_partial_reg: ?usize = null;
+            for (self.free_until_pos, 0..) |pos, r| {
+                if (pos <= min_partial or !canSplitBefore(current.start(), pos)) continue;
+                if (max_partial_reg == null or pos > self.free_until_pos[max_partial_reg.?]) {
+                    max_partial_reg = r;
+                }
+            }
+            if (max_partial_reg) |reg| {
+                current.assigned = reg;
+                return .{ .assigned_split_before = self.free_until_pos[reg] };
+            }
+        }
+
+        return .failed;
+    }
+
+    /// Wimmer Figure 5: allocation with spilling.
+    fn allocateBlockedReg(self: *Walker, current: *Interval) Blocked {
+        std.debug.assert(self.next_use_pos.len > 0);
         const position = current.start();
 
-        // Check for intervals in active that are handled or inactive
-        const prev_inactive_len = inactive.items.len;
-        var i = active.items.len;
-        while (i > 0) {
-            i -= 1;
-            const it = active.items[i];
-            // if it ends before position then
-            if (it.endsBefore(position)) {
-                // move it from active to handled
-                _ = active.swapRemove(i);
-                it.state = .handled;
-                // else if it does not cover position then
-            } else if (!it.covers(position)) {
-                // move it from active to inactive
-                _ = active.swapRemove(i);
-                it.state = .inactive;
-                try inactive.append(mem, it);
+        // set nextUsePos (and blockPos) of all pregs to maxInt
+        @memset(self.next_use_pos, std.math.maxInt(u64));
+        @memset(self.block_pos, std.math.maxInt(u64));
+
+        // Fixed intervals cannot be evicted.
+        for (self.active_fixed.items) |it| {
+            const reg = it.assigned.?;
+            self.next_use_pos[reg] = 0;
+            self.block_pos[reg] = 0;
+        }
+
+        for (self.inactive_fixed.items) |it| {
+            const pos = it.nextIntersection(current) orelse continue;
+            const reg = it.assigned.?;
+            self.block_pos[reg] = @min(self.block_pos[reg], pos);
+            self.next_use_pos[reg] = @min(self.next_use_pos[reg], pos);
+        }
+
+        // For each interval it in active do
+        for (self.active.items) |it| {
+            std.debug.assert(it.state == .active);
+            const reg = it.assigned.?;
+            std.debug.assert(self.block_pos[reg] > 0);
+            // nextUsePos[it.reg] = next use of it after start of current
+            self.next_use_pos[reg] = @min(self.next_use_pos[reg], it.nextUseAfter(position));
+        }
+
+        // for each interval it in inactive intersecting with current
+        for (self.inactive.items) |it| {
+            std.debug.assert(it.state == .inactive);
+            // Intersection is only the *filter* here. Unlike Figure 4, the value
+            // stored is the next use position, not the intersection position —
+            // Figure 5 ranks registers by how soon they are needed again.
+            if (it.nextIntersection(current) == null) continue;
+            const reg = it.assigned.?;
+            // @min because an active and an inactive interval can hold the same reg,
+            // so both loops may write this slot; we want the earliest use.
+            self.next_use_pos[reg] = @min(self.next_use_pos[reg], it.nextUseAfter(position));
+        }
+
+        // Find reg with highest nextUsePos.
+        var best_reg: ?usize = null;
+        var best: u64 = 0;
+        for (self.next_use_pos, 0..) |pos, r| {
+            const usable = current.endsBefore(self.block_pos[r]) or
+                (self.enable_splitting and canSplitBefore(position, self.block_pos[r]));
+            if (!usable) continue;
+            if (best_reg == null or pos > best) {
+                best_reg = r;
+                best = pos;
             }
         }
 
-        // Check for intervals in inactive that are handled or active
-        i = prev_inactive_len;
-        while (i > 0) {
-            i -= 1;
-            const it = inactive.items[i];
-            // if it ends before position then
-            if (it.endsBefore(position)) {
-                // move it from inactive to handled
-                _ = inactive.swapRemove(i);
-                it.state = .handled;
-            } else if (it.covers(position)) {
-                // move it from inactive to active
-                _ = inactive.swapRemove(i);
-                it.state = .active;
-                try active.append(mem, it);
-            }
-        }
+        const reg = best_reg orelse return .spill_current;
 
-        const prev_inactive_fixed_len = inactive_fixed.items.len;
-        i = active_fixed.items.len;
-        while (i > 0) {
-            i -= 1;
-            const it = active_fixed.items[i];
-            if (it.endsBefore(position)) {
-                _ = active_fixed.swapRemove(i);
-            } else if (!it.covers(position)) {
-                _ = active_fixed.swapRemove(i);
-                try inactive_fixed.append(mem, it);
-            }
-        }
-
-        i = prev_inactive_fixed_len;
-        while (i > 0) {
-            i -= 1;
-            const it = inactive_fixed.items[i];
-            if (it.endsBefore(position)) {
-                _ = inactive_fixed.swapRemove(i);
-            } else if (it.covers(position)) {
-                _ = inactive_fixed.swapRemove(i);
-                try active_fixed.append(mem, it);
-            }
-        }
-
-        // A value a landing pad reads has to be in memory whatever the pressure
-        // is, so it never competes for a register. Before Figure 4, not inside
-        // it: this is not a spill decision, it is a location the pad requires.
-        if (current.must_spill) {
-            current.setSpillSlot(next_spill_slot);
-            next_spill_slot += 1;
-            continue;
-        }
-
-        // find a register for current
-        // TRYALLOCATEFREEREG
-        // If allocation fails, then allocateblockedreg
-        switch (tryAllocateFreeReg(current, active.items, inactive.items, active_fixed.items, inactive_fixed.items, free_until_pos)) {
-            .assigned => {}, // success
-            .failed => switch (allocateBlockedReg(current, active.items, inactive.items, active_fixed.items, inactive_fixed.items, next_use_pos, block_pos)) {
-                // "assign spill slot to current": every other interval is needed
-                // sooner, so current is the cheapest thing to leave in memory. It
-                // never enters active — the `current.assigned` check below skips
-                // it, since it has no register to hold.
-                .spill_current => {
-                    current.setSpillSlot(next_spill_slot);
-                    next_spill_slot += 1;
-                },
-
-                // Take reg away from whoever is holding it. The paper *splits* the
-                // blockers, so their part before `position` keeps the register and
-                // the remainder goes back into unhandled; spilling them whole is
-                // strictly more conservative, and either way reg is free from
-                // `position` onward.
-                .spill_blockers => |reg| {
-                    var blockers: usize = 0;
-
-                    // "split active interval for reg at position". At most one
-                    // active interval holds reg — both figures assert that — so
-                    // this stops at the first hit, which also keeps the
-                    // swapRemove from disturbing the walk.
-                    for (active.items, 0..) |it, idx| {
-                        if (it.assigned.? != reg) continue;
-                        it.setSpillSlot(next_spill_slot);
-                        next_spill_slot += 1;
-                        _ = active.swapRemove(idx);
-                        blockers += 1;
-                        break;
-                    }
-
-                    // "split any inactive interval for reg at the end of its
-                    // lifetime hole". Several inactive intervals can share reg,
-                    // and only the ones overlapping current are in the way — the
-                    // rest keep it, which is the whole point of holes. Walked
-                    // backwards because swapRemove moves the tail down.
-                    var j = inactive.items.len;
-                    while (j > 0) {
-                        j -= 1;
-                        const it = inactive.items[j];
-                        if (it.assigned.? != reg) continue;
-                        if (it.nextIntersection(current) == null) continue;
-                        it.setSpillSlot(next_spill_slot);
-                        next_spill_slot += 1;
-                        _ = inactive.swapRemove(j);
-                        blockers += 1;
-                    }
-
-                    // Figure 4 only fails once every register is held by an active
-                    // interval or an intersecting inactive one, so the register
-                    // Figure 5 picked must have had a blocker here. If this trips,
-                    // current just took a register nobody gave up.
-                    std.debug.assert(blockers > 0);
-
-                    current.assigned = reg;
-                },
-            },
-        }
-
-        if (current.assigned) |_| {
-            current.state = .active;
-            try active.append(mem, current);
+        // if first usage of current is after nextUsePos[reg] then
+        if ((current.firstUse() orelse std.math.maxInt(u64)) > best) {
+            // all other intervals are used before current, so it is best to spill
+            // current itself:
+            return .spill_current;
+        } else {
+            // spill intervals that currently block reg:
+            //   split active interval for reg at position
+            //   split any inactive interval for reg at the end of its lifetime hole
+            return .{ .spill_blockers = reg };
         }
     }
-
-    return next_spill_slot;
-}
+};
 
 /// Bit `r` set means physical register `r` is live across a call. 64 bits is far
 /// more than the allocator ever hands out (`num_regs` is 16), and a mask keeps a
@@ -279,9 +616,16 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
     }
 
     for (intervals) |*iv| {
-        // A spilled or never-live value has no register to save.
-        if (iv.assigned == null) continue;
-        try order.append(mem, iv);
+        if (iv.split_children.items.len > 0) {
+            for (iv.split_children.items) |child| {
+                if (child.assigned == null) continue;
+                try order.append(mem, child);
+            }
+        } else {
+            // A spilled or never-live value has no register to save.
+            if (iv.assigned == null) continue;
+            try order.append(mem, iv);
+        }
     }
 
     // Sort all of the intervals by start
@@ -330,179 +674,6 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
         try entries.append(mem, .{ .pos = current.instruction_id, .regs = regs });
     }
     return .{ .entries = try entries.toOwnedSlice(mem) };
-}
-
-/// Wimmer Figure 4: allocation without spilling.
-fn tryAllocateFreeReg(
-    current: *Interval,
-    active: []const *Interval,
-    inactive: []const *Interval,
-    active_fixed: []const *const Interval,
-    inactive_fixed: []const *const Interval,
-    free_until_pos: []u64,
-) FreeReg {
-    std.debug.assert(free_until_pos.len > 0);
-
-    // set freeUntilPos of all pregs to maxInt
-    @memset(free_until_pos, std.math.maxInt(u64));
-
-    // For each interval it in active do
-    for (active) |it| {
-        std.debug.assert(it.state == .active);
-        std.debug.assert(free_until_pos[it.assigned.?] == std.math.maxInt(u64));
-        free_until_pos[it.assigned.?] = 0;
-    }
-
-    for (active_fixed) |it| {
-        const reg = it.assigned.?;
-        std.debug.assert(free_until_pos[reg] == std.math.maxInt(u64));
-        free_until_pos[reg] = 0;
-    }
-
-    // for each interval it in inactive intersecting with current
-    for (inactive) |it| {
-        std.debug.assert(it.state == .inactive);
-        const pos = it.nextIntersection(current) orelse continue;
-        const reg = it.assigned.?;
-        // Several inactive intervals can share a reg, we want the first busy one.
-        free_until_pos[reg] = @min(free_until_pos[reg], pos);
-    }
-
-    const current_end = current.end();
-    for (inactive_fixed) |it| {
-        const reg = it.assigned.?;
-        if (it.nextIntersection(current)) |pos| {
-            free_until_pos[reg] = @min(free_until_pos[reg], pos);
-        } else if (it.nextRangeAtOrAfter(current_end)) |pos| {
-            // Even when `current` finishes before the fixed clobber, record when
-            // the register becomes busy so `minFullReg` prefers packing short
-            // intervals into gaps ahead of clobbers.
-            free_until_pos[reg] = @min(free_until_pos[reg], pos);
-        }
-    }
-
-    // Paper §5.2: take the hinted register before looking for the widest-open one.
-    // A hint past the end of the file is ignored rather than rejected: the hint is
-    // advisory, and the calling convention names argument registers without knowing
-    // how many of them a given scan was told it may hand out.
-    if (current.hint) |h| {
-        if (h < free_until_pos.len and current.endsBefore(free_until_pos[h])) {
-            current.assigned = h;
-            return .assigned;
-        }
-    }
-
-    // Pick the register that fits the whole interval with the smallest
-    // `free_until_pos` (Graal's `minFullReg`), keeping unclobbered registers free
-    // for intervals that span a fixed clobber. Strict `<` breaks ties to lower reg.
-    var min_full_reg: ?usize = null;
-    for (free_until_pos, 0..) |pos, r| {
-        if (!current.endsBefore(pos)) continue;
-        if (min_full_reg == null or pos < free_until_pos[min_full_reg.?]) {
-            min_full_reg = r;
-        }
-    }
-
-    // if current ends before freeUntilPos[reg] then
-    //   register available for the whole interval
-    if (min_full_reg) |reg| {
-        current.assigned = reg;
-        return .assigned;
-    }
-
-    // else register available for the first part of the interval
-    //   split current before freeUntilPos[reg]
-    return .failed;
-}
-
-const Blocked = union(enum) {
-    spill_current,
-    spill_blockers: usize,
-};
-
-/// Wimmer Figure 5: allocation with spilling.
-fn allocateBlockedReg(
-    current: *Interval,
-    active: []const *Interval,
-    inactive: []const *Interval,
-    active_fixed: []const *const Interval,
-    inactive_fixed: []const *const Interval,
-    next_use_pos: []u64,
-    block_pos: []u64,
-) Blocked {
-    std.debug.assert(next_use_pos.len > 0);
-    const position = current.start();
-
-    // set nextUsePos (and blockPos) of all pregs to maxInt
-    @memset(next_use_pos, std.math.maxInt(u64));
-    @memset(block_pos, std.math.maxInt(u64));
-
-    // Fixed intervals cannot be evicted.
-    for (active_fixed) |it| {
-        const reg = it.assigned.?;
-        next_use_pos[reg] = 0;
-        block_pos[reg] = 0;
-    }
-
-    for (inactive_fixed) |it| {
-        const pos = it.nextIntersection(current) orelse continue;
-        const reg = it.assigned.?;
-        block_pos[reg] = @min(block_pos[reg], pos);
-        next_use_pos[reg] = @min(next_use_pos[reg], pos);
-    }
-
-    // For each interval it in active do
-    for (active) |it| {
-        std.debug.assert(it.state == .active);
-        const reg = it.assigned.?;
-        std.debug.assert(block_pos[reg] > 0);
-        // nextUsePos[it.reg] = next use of it after start of current
-        next_use_pos[reg] = @min(next_use_pos[reg], it.nextUseAfter(position));
-    }
-
-    // for each interval it in inactive intersecting with current
-    for (inactive) |it| {
-        std.debug.assert(it.state == .inactive);
-        // Intersection is only the *filter* here. Unlike Figure 4, the value
-        // stored is the next use position, not the intersection position —
-        // Figure 5 ranks registers by how soon they are needed again.
-        if (it.nextIntersection(current) == null) continue;
-        const reg = it.assigned.?;
-        // @min because an active and an inactive interval can hold the same reg,
-        // so both loops may write this slot; we want the earliest use.
-        next_use_pos[reg] = @min(next_use_pos[reg], it.nextUseAfter(position));
-    }
-
-    // Find reg with highest nextUsePos.
-    // Without interval splitting, `current` can only take a register with no
-    // fixed clobber during its lifetime.
-    var best_reg: ?usize = null;
-    var best: u64 = 0;
-    for (next_use_pos, 0..) |pos, r| {
-        if (!current.endsBefore(block_pos[r])) continue;
-        if (best_reg == null or pos > best) {
-            best_reg = r;
-            best = pos;
-        }
-    }
-
-    const reg = best_reg orelse return .spill_current;
-
-    // if first usage of current is after nextUsePos[reg] then
-    if ((current.firstUse() orelse std.math.maxInt(u64)) > best) {
-        // all other intervals are used before current, so it is best to spill
-        // current itself:
-        return .spill_current;
-    } else {
-        // spill intervals that currently block reg:
-        //   split active interval for reg at position
-        //   split any inactive interval for reg at the end of its lifetime hole
-        return .{ .spill_blockers = reg };
-    }
-
-    // Still to come once interval splitting lands: Figure 5 closes with
-    //   if current intersects with the fixed interval for reg then
-    //       split current before this intersection
 }
 
 const testing = std.testing;
@@ -1039,4 +1210,209 @@ test "Interval.split partitions ranges and uses and keeps split_children sorted"
     try testing.expectEqual(mid, parent.childAt(22, .use));
     try testing.expectEqual(tail, parent.childAt(28, .use));
     try testing.expectEqual(tail, parent.childAt(30, .use));
+}
+
+fn expectValidSplitAllocation(mem: std.mem.Allocator, intervals: []Interval, fixed: []const Interval) !void {
+    var pieces: std.ArrayList(*Interval) = .empty;
+    defer pieces.deinit(mem);
+
+    for (intervals) |*iv| {
+        if (iv.ranges.items.len == 0) continue;
+        if (iv.split_children.items.len == 0) {
+            try testing.expect((iv.assigned != null) != (iv.spill_slot != null));
+            try pieces.append(mem, iv);
+            continue;
+        }
+        try testing.expectEqual(iv, iv.split_children.items[0]);
+        var prev_end: u64 = 0;
+        var seen_slot: ?u64 = null;
+        for (iv.split_children.items, 0..) |c, idx| {
+            try testing.expectEqual(iv, c.splitParent());
+            try testing.expect(c.ranges.items.len > 0);
+            if (idx > 0) try testing.expect(c.start() >= prev_end);
+            prev_end = c.end();
+            try testing.expect((c.assigned != null) != (c.spill_slot != null));
+            if (c.spill_slot) |s| {
+                if (seen_slot) |prev_s| {
+                    try testing.expectEqual(prev_s, s);
+                } else {
+                    seen_slot = s;
+                }
+            }
+            try pieces.append(mem, c);
+        }
+    }
+
+    for (pieces.items, 0..) |a, i| {
+        const a_reg = a.assigned orelse continue;
+        if (a_reg < fixed.len) {
+            if (a.nextIntersection(&fixed[a_reg])) |pos| {
+                std.debug.print("v{d} [{d},{d}) conflicts with fixed r{d} at {d}\n", .{
+                    a.instruction_id, a.start(), a.end(), a_reg, pos,
+                });
+                return error.RegisterConflict;
+            }
+        }
+        for (pieces.items[i + 1 ..]) |b| {
+            const b_reg = b.assigned orelse continue;
+            if (a_reg != b_reg) continue;
+            if (a.nextIntersection(b)) |pos| {
+                std.debug.print("v{d} [{d},{d}) and v{d} [{d},{d}) both hold r{d} at {d}\n", .{
+                    a.instruction_id, a.start(), a.end(), b.instruction_id, b.start(), b.end(), a_reg, pos,
+                });
+                return error.RegisterConflict;
+            }
+        }
+    }
+}
+
+test "linearScanSplit assigns a partial free register and splits before intersection" {
+    const mem = testing.allocator;
+    // Wimmer Figure 3b: `a` holds r0 throughout; `hole` holds r1 [4, 8) and [20, 30).
+    // `c` [10, 28) takes r1 up to 19 and splits instead of spilling immediately.
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 2, .to = 32 }}, .uses = &.{ 2, 12, 22, 30 } },
+        .{ .id = 2, .ranges = &.{ .{ .from = 4, .to = 8 }, .{ .from = 20, .to = 30 } }, .uses = &.{ 4, 22, 28 } },
+        .{ .id = 3, .ranges = &.{.{ .from = 10, .to = 28 }}, .uses = &.{ 10, 14, 26 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    var res = try linearScanSplit(mem, intervals, &.{}, 2);
+    defer res.deinit(mem);
+
+    const c = &intervals[2];
+    try testing.expect(c.split_children.items.len >= 2);
+    try testing.expectEqual(1, c.assigned);
+    try testing.expect(c.end() <= 20);
+    try testing.expect(c.split_children.items[1].insert_move_when_activated);
+    try expectValidSplitAllocation(mem, intervals, &.{});
+}
+
+test "linearScanSplit splits around fixed clobbers and reuses one canonical spill slot" {
+    const mem = testing.allocator;
+    // Two clobbers across all registers force `v` to spill twice and reload after each;
+    // both spilled children must share spill slot 0.
+    const fixed = try fixedFixture(mem, 1, &.{
+        .{ .id = 0, .ranges = &.{ .{ .from = 10, .to = 11 }, .{ .from = 24, .to = 25 } } },
+    });
+    defer freeFixture(mem, fixed);
+
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 34 }}, .uses = &.{ 4, 16, 30 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    var res = try linearScanSplit(mem, intervals, fixed, 1);
+    defer res.deinit(mem);
+
+    const v = &intervals[0];
+    try testing.expectEqual(1, res.spill_slots);
+    try testing.expectEqual(0, v.childAt(10, .def).spill_slot);
+    try testing.expectEqual(0, v.childAt(24, .def).spill_slot);
+    try testing.expectEqual(0, v.childAt(16, .use).assigned);
+    try testing.expectEqual(0, v.childAt(30, .use).assigned);
+    try expectValidSplitAllocation(mem, intervals, fixed);
+}
+
+test "linearScanSplit splits evicted active and inactive blockers, and spills current on near blockers" {
+    const mem = testing.allocator;
+    // Active eviction + reload (Figure 6a): `x` [4, 30) evicted by `y` [12, 20) on 1 reg.
+    {
+        const intervals = try fixture(mem, &.{
+            .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 30 }}, .uses = &.{ 4, 28 } },
+            .{ .id = 2, .ranges = &.{.{ .from = 12, .to = 20 }}, .uses = &.{ 12, 18 } },
+        });
+        defer freeFixture(mem, intervals);
+
+        var res = try linearScanSplit(mem, intervals, &.{}, 1);
+        defer res.deinit(mem);
+
+        try testing.expectEqual(1, res.spill_slots);
+        try testing.expectEqual(0, intervals[1].assigned);
+        try testing.expectEqual(0, intervals[0].childAt(4, .use).assigned);
+        try testing.expectEqual(0, intervals[0].childAt(12, .def).spill_slot);
+        try testing.expectEqual(0, intervals[0].childAt(28, .use).assigned);
+        try expectValidSplitAllocation(mem, intervals, &.{});
+    }
+
+    // Spill current + reload (Figure 6b): `y` isn't used until 26, after `x`'s use at 14.
+    {
+        const intervals = try fixture(mem, &.{
+            .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 22 }}, .uses = &.{ 4, 14, 20 } },
+            .{ .id = 2, .ranges = &.{.{ .from = 10, .to = 30 }}, .uses = &.{ 26, 28 } },
+        });
+        defer freeFixture(mem, intervals);
+
+        var res = try linearScanSplit(mem, intervals, &.{}, 1);
+        defer res.deinit(mem);
+
+        try testing.expectEqual(1, res.spill_slots);
+        try testing.expectEqual(0, intervals[0].assigned);
+        try testing.expectEqual(0, intervals[1].childAt(12, .def).spill_slot);
+        try testing.expectEqual(0, intervals[1].childAt(26, .use).assigned);
+        try expectValidSplitAllocation(mem, intervals, &.{});
+    }
+
+    // Inactive eviction in hole: `hole` splits in [8, 11) and takes r0 at 11 with zero spills.
+    {
+        const intervals = try fixture(mem, &.{
+            .{ .id = 1, .ranges = &.{.{ .from = 2, .to = 11 }}, .uses = &.{ 2, 10 } },
+            .{ .id = 2, .ranges = &.{ .{ .from = 4, .to = 8 }, .{ .from = 11, .to = 30 } }, .uses = &.{ 4, 26 } },
+            .{ .id = 3, .ranges = &.{.{ .from = 10, .to = 28 }}, .uses = &.{ 10, 26 } },
+        });
+        defer freeFixture(mem, intervals);
+
+        var res = try linearScanSplit(mem, intervals, &.{}, 2);
+        defer res.deinit(mem);
+
+        try testing.expectEqual(0, res.spill_slots);
+        try testing.expectEqual(2, intervals[1].split_children.items.len);
+        try testing.expectEqual(1, intervals[1].childAt(4, .use).assigned);
+        try testing.expectEqual(0, intervals[1].childAt(26, .use).assigned);
+        try testing.expect(!intervals[1].split_children.items[1].insert_move_when_activated);
+        try expectValidSplitAllocation(mem, intervals, &.{});
+    }
+
+    // Evict blocker then split current before fixed clobber (Figure 5 closing check).
+    {
+        const fixed = try fixedFixture(mem, 1, &.{
+            .{ .id = 0, .ranges = &.{.{ .from = 20, .to = 21 }} },
+        });
+        defer freeFixture(mem, fixed);
+
+        const intervals = try fixture(mem, &.{
+            .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 19 }}, .uses = &.{ 4, 18 } },
+            .{ .id = 2, .ranges = &.{.{ .from = 10, .to = 28 }}, .uses = &.{ 10, 26 } },
+        });
+        defer freeFixture(mem, intervals);
+
+        var res = try linearScanSplit(mem, intervals, fixed, 1);
+        defer res.deinit(mem);
+
+        try testing.expectEqual(0, intervals[1].childAt(10, .use).assigned);
+        try testing.expect(intervals[1].childAt(20, .def).spill_slot != null);
+        try testing.expectEqual(0, intervals[1].childAt(26, .use).assigned);
+        try expectValidSplitAllocation(mem, intervals, fixed);
+    }
+}
+
+test "computeSaves respects split children and skips spilled segments" {
+    const mem = testing.allocator;
+    const intervals = try idFixture(mem, 3, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 4, .to = 32 }}, .uses = &.{ 4, 26, 30 } },
+        .{ .id = 1, .ranges = &.{.{ .from = 12, .to = 20 }}, .uses = &.{ 12, 18 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    var res = try linearScanSplit(mem, intervals, &.{}, 1);
+    defer res.deinit(mem);
+
+    const saves = try computeSaves(mem, intervals, &.{
+        .{ .pos = 16, .clobbers = all_regs },
+        .{ .pos = 28, .clobbers = all_regs },
+    });
+    defer saves.deinit(mem);
+
+    try testing.expectEqual(maskOf(&.{0}), saves.get(16));
+    try testing.expectEqual(maskOf(&.{0}), saves.get(28));
 }

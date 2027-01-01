@@ -230,6 +230,8 @@ pub const Interval = struct {
         }
         self.uses.shrinkRetainingCapacity(u_idx);
         std.debug.assert(self.ranges.items.len > 0 and child.ranges.items.len > 0);
+        // True when the value is live across `split_pos` (not splitting inside a hole).
+        child.insert_move_when_activated = self.end() == split_pos and child.start() == split_pos;
         return child;
     }
 
