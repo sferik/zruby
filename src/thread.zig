@@ -21,6 +21,7 @@ const Wants = @import("reactor.zig").Wants;
 const Job = @import("blocking.zig").Job;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const FiberState = @import("fiber.zig").FiberState;
+const RFiber = @import("fiber.zig").RFiber;
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -94,17 +95,26 @@ pub const RThread = struct {
         return v.cast(Self);
     }
 
-    /// `Primitive.rb_thread_spawn(thread, body, args, kwargs)`: create the native thread
-    /// state for the freshly allocated `Thread` running `body` (the block, as a `Proc`).
-    /// Enqueues it runnable; it runs when the current thread next yields (`join`/`pass`).
+    /// `Primitive.rb_thread_spawn(thread, body, args, kwargs, storage)`: create the
+    /// native thread state for the freshly allocated `Thread` running `body` (the
+    /// block, as a `Proc`). Installs `storage` (if non-nil) on its root fiber before
+    /// returning so the child cannot observe missing fiber storage if preempted.
     /// False when the program is ending, and it's too late for another one.
-    pub fn spawnPrimitive(rt: *Runtime, recv: Value, body: Value, args: Value, kwargs: Value) Error!Value {
-        const th = try castThread(rt, recv);
+    pub fn spawnPrimitive(rt: *Runtime, recv: Value, body: Value, args: Value, kwargs: Value, storage: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const body_h = scope.holdRef(body);
+        const args_h = scope.holdRef(args);
+        const kwargs_h = scope.holdRef(kwargs);
+        const storage_h = scope.holdRef(storage);
+
+        _ = try castThread(rt, recv_h.get());
         if (rt.scheduler.terminating) return Value.qfalse;
-        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, recv, body) catch return error.OutOfMemory;
-        ts.args = args;
-        ts.kwargs = kwargs;
-        th.state = ts;
+        const ts = rt.scheduler.spawn(rt.mem, rt, rt.vm, recv_h.get(), body_h.get()) catch return error.OutOfMemory;
+        ts.args = args_h.get();
+        ts.kwargs = kwargs_h.get();
+        recv_h.get().cast(Self).state = ts;
         // A new thread starts with its parent's `handle_interrupt` masks. The stack is
         // a fresh array (each thread pushes and pops its own); the masks are shared.
         const parent = rt.scheduler.current.interrupt_masks;
@@ -115,6 +125,11 @@ pub const RThread = struct {
             const src = rt.scheduler.current.interrupt_masks.cast(RArray);
             for (0..n) |i| copy.cast(RArray).pushPresized(rt.heap, try src.get(@intCast(i)));
             ts.interrupt_masks = copy;
+        }
+        if (!storage_h.get().isNil()) {
+            const f = scope.holdRef(try RFiber.rootFiber(rt, ts));
+            const iv_id = try rt.intern("@storage");
+            try f.get().writeIvar(rt, iv_id, storage_h.get());
         }
         return Value.qtrue;
     }
