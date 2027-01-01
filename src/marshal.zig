@@ -23,6 +23,7 @@ const RException = @import("exception.zig").RException;
 const struct_mod = @import("struct.zig");
 const RStruct = struct_mod.RStruct;
 const encoding = @import("encoding.zig");
+const fstring = @import("fstring.zig");
 
 pub const MAJOR_VERSION: u8 = 4;
 pub const MINOR_VERSION: u8 = 8;
@@ -650,6 +651,9 @@ const Loader = struct {
     offset: usize = 0,
     symbols: handle.Local(RArray),
     data: handle.Local(RArray),
+    /// Objects whose contents are still being read, to their indexes in `data`. A link
+    /// to one of these isn't passed to `proc`.
+    partial: handle.Local(IdentityHash),
     proc: handle.Ref,
     freeze: bool,
 
@@ -853,10 +857,19 @@ const Loader = struct {
         return idx;
     }
 
-    fn storeEntry(self: *Loader, idx: usize, v: Value) Value {
+    fn storeEntry(self: *Loader, idx: usize, v: Value) Error!Value {
         const stored = self.data.ptr().storeInPlace(self.rt.heap, idx, v);
         std.debug.assert(stored);
-        return v;
+        if (!self.tracksPartial()) return v;
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const held = scope.holdRef(v);
+        try self.partial.ptr().put(self.rt, held.get(), Value.fromInt(@intCast(idx)));
+        return held.get();
+    }
+
+    fn tracksPartial(self: *const Loader) bool {
+        return self.freeze or !self.proc.get().isNil();
     }
 
     fn registerEntry(self: *Loader, v: Value) !Value {
@@ -867,19 +880,44 @@ const Loader = struct {
         return self.storeEntry(idx, held.get());
     }
 
+    /// Every value passes through here once it is complete: `freeze:` applies, then
+    /// the proc, whose result takes the value's place. `partial` is set when the
+    /// caller has more to read into it and will do this itself.
     fn leave(self: *Loader, v_arg: Value, partial: bool) Error!Value {
+        if (partial or !self.tracksPartial()) return v_arg;
         const scope = self.rt.newScope();
         defer scope.release();
-        var v = scope.holdRef(v_arg);
-        if (self.freeze and !partial) {
-            if (!v.get().isClass() and !v.get().isModule()) {
+        const v = scope.holdRef(v_arg);
+        const idx = self.partial.ptr().delete(v.get());
+        return self.finish(v.get(), idx);
+    }
+
+    /// `leave` for an object `_load` or `marshal_load` built. It stays in `partial`, as
+    /// in CRuby: the proc isn't called again for links to it.
+    fn leaveUser(self: *Loader, v: Value, partial: bool) Error!Value {
+        if (partial or !self.tracksPartial()) return v;
+        return self.finish(v, null);
+    }
+
+    fn finish(self: *Loader, v_arg: Value, idx: ?Value) Error!Value {
+        const scope = self.rt.newScope();
+        defer scope.release();
+        const v = scope.holdRef(v_arg);
+        if (self.freeze and !v.get().isClass() and !v.get().isModule()) {
+            if (v.get().isString() and fstring.isBare(self.rt, v.get())) {
+                v.set(try fstring.intern(self.rt, v.get()));
+                // A link finds the interned String too.
+                if (idx) |i| _ = self.data.ptr().storeInPlace(self.rt.heap, @intCast(i.toInt()), v.get());
+            } else {
                 try object.freeze(self.rt, v.get());
             }
         }
-        if (!self.proc.get().isNil() and !partial) {
-            v = scope.holdRef(try self.rt.dispatch(try self.rt.intern("call"), self.proc.get(), &.{v.get()}));
-        }
-        return v.get();
+        return self.callProc(v.get());
+    }
+
+    fn callProc(self: *Loader, v: Value) Error!Value {
+        if (self.proc.get().isNil()) return v;
+        return self.rt.dispatch(try self.rt.intern("call"), self.proc.get(), &.{v});
     }
 
     fn extendWithModules(self: *Loader, v_arg: Value, extmod: handle.Local(RArray)) Error!void {
@@ -987,10 +1025,10 @@ const Loader = struct {
         defer scope.release();
         const extmod = scope.hold(RArray, Value.qnil);
         var has_iv = false;
-        return self.readObject0(&has_iv, extmod);
+        return self.readObject0(&has_iv, extmod, false);
     }
 
-    fn readObject0(self: *Loader, ivp: ?*bool, extmod_arg: handle.Local(RArray)) Error!Value {
+    fn readObject0(self: *Loader, ivp: ?*bool, extmod_arg: handle.Local(RArray), partial: bool) Error!Value {
         const scope = self.rt.newScope();
         defer scope.release();
         var extmod = extmod_arg;
@@ -1002,23 +1040,21 @@ const Loader = struct {
                 if (id < 0 or @as(usize, @intCast(id)) >= self.data.ptr().len()) {
                     return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (unlinked)");
                 }
-                var v = scope.holdRef(self.data.ptr().slice()[@intCast(id)]);
-                if (v.get() == Value.qundef) {
+                const v = self.data.ptr().slice()[@intCast(id)];
+                if (v == Value.qundef) {
                     return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (unlinked)");
                 }
-                if (!self.proc.get().isNil()) {
-                    v = scope.holdRef(try self.rt.dispatch(try self.rt.intern("call"), self.proc.get(), &.{v.get()}));
-                }
-                return v.get();
+                if (self.partial.ptr().get(v) != null) return v;
+                return self.callProc(v);
             },
             TYPE_IVAR => {
                 var iv = true;
-                const v = scope.holdRef(try self.readObject0(&iv, extmod));
+                const v = scope.holdRef(try self.readObject0(&iv, extmod, true));
                 if (iv) {
                     var has_enc = false;
                     try self.readIvars(v.get(), &has_enc);
                 }
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_EXTENDED => {
                 const path = try self.readUnique();
@@ -1027,7 +1063,7 @@ const Loader = struct {
                     extmod = scope.hold(RArray, try RArray.init(self.rt, 2, self.rt.cArray));
                 }
                 try extmod.ptr().push(self.rt, m.get());
-                return self.readObject0(ivp, extmod);
+                return self.readObject0(ivp, extmod, partial);
             },
             TYPE_UCLASS => {
                 const path = try self.readUnique();
@@ -1047,25 +1083,25 @@ const Loader = struct {
                         if (!isSubclassOf(klass.get(), self.rt.cRegexp)) {
                             return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)");
                         }
-                        break :blk try self.readRegexp(klass.get(), idx, ivp, extmod);
+                        break :blk try self.readRegexp(klass.get(), idx, ivp, extmod, partial);
                     },
                     TYPE_ARRAY => blk: {
                         if (!isSubclassOf(klass.get(), self.rt.cArray)) {
                             return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)");
                         }
-                        break :blk try self.readArray(klass.get(), idx, ivp, extmod);
+                        break :blk try self.readArray(klass.get(), idx, ivp, extmod, partial);
                     },
                     TYPE_HASH, TYPE_HASH_DEF => blk: {
                         if (!isSubclassOf(klass.get(), self.rt.cHash)) {
                             return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)");
                         }
                         const by_id = klass.get() == self.rt.cHash;
-                        break :blk try self.readHash(klass.get(), next_c == TYPE_HASH_DEF, by_id, idx, ivp, extmod);
+                        break :blk try self.readHash(klass.get(), next_c == TYPE_HASH_DEF, by_id, idx, ivp, extmod, partial);
                     },
                     else => return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (user class)"),
                 });
                 if (next_c == TYPE_STRING) {
-                    _ = self.storeEntry(idx, v.get());
+                    _ = try self.storeEntry(idx, v.get());
                     if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
                     if (ivp) |p| {
                         if (p.*) {
@@ -1074,16 +1110,16 @@ const Loader = struct {
                             p.* = false;
                         }
                     }
-                    return self.leave(v.get(), false);
+                    return self.leave(v.get(), partial);
                 }
                 return v.get();
             },
-            TYPE_NIL => return Value.qnil,
-            TYPE_TRUE => return Value.qtrue,
-            TYPE_FALSE => return Value.qfalse,
+            TYPE_NIL => return self.leave(Value.qnil, partial),
+            TYPE_TRUE => return self.leave(Value.qtrue, partial),
+            TYPE_FALSE => return self.leave(Value.qfalse, partial),
             TYPE_FIXNUM => {
                 const n = try self.readLong();
-                return Value.fromInt(n);
+                return self.leave(Value.fromInt(n), partial);
             },
             TYPE_FLOAT => {
                 const bytes = try self.readSizedBytesAlloc();
@@ -1101,7 +1137,7 @@ const Loader = struct {
                 };
                 const v = scope.holdRef(try RNumeric.newFloat(self.rt, d));
                 _ = try self.registerEntry(v.get());
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_BIGNUM => {
                 const sign = try self.readByte();
@@ -1125,14 +1161,14 @@ const Loader = struct {
                 }
                 const v = scope.holdRef(try RBignum.fromDigits(self.rt, digits, sign == '-'));
                 _ = try self.registerEntry(v.get());
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_STRING => {
                 const idx = try self.prepareEntry();
                 const bytes = try self.readSizedBytesAlloc();
                 defer self.rt.mem.free(bytes);
                 const v = scope.holdRef(try RString.initIn(self.rt, bytes, self.rt.cString, .ascii_8bit));
-                _ = self.storeEntry(idx, v.get());
+                _ = try self.storeEntry(idx, v.get());
                 if (ivp) |p| {
                     if (p.*) {
                         var has_enc = false;
@@ -1140,33 +1176,33 @@ const Loader = struct {
                         p.* = false;
                     }
                 }
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_REGEXP => {
                 const idx = try self.prepareEntry();
-                return self.readRegexp(self.rt.cRegexp, idx, ivp, extmod);
+                return self.readRegexp(self.rt.cRegexp, idx, ivp, extmod, partial);
             },
             TYPE_ARRAY => {
                 const idx = try self.prepareEntry();
-                return self.readArray(self.rt.cArray, idx, ivp, extmod);
+                return self.readArray(self.rt.cArray, idx, ivp, extmod, partial);
             },
             TYPE_HASH, TYPE_HASH_DEF => {
                 const idx = try self.prepareEntry();
-                return self.readHash(self.rt.cHash, c == TYPE_HASH_DEF, false, idx, ivp, extmod);
+                return self.readHash(self.rt.cHash, c == TYPE_HASH_DEF, false, idx, ivp, extmod, partial);
             },
             TYPE_OBJECT => {
                 const idx = try self.prepareEntry();
                 const path = try self.readUnique();
                 const klass = scope.holdRef(try self.path2classOnly(path));
                 const v = scope.holdRef(try self.allocByKlass(klass.get()));
-                _ = self.storeEntry(idx, v.get());
+                _ = try self.storeEntry(idx, v.get());
                 var has_enc = false;
                 try self.readIvars(v.get(), &has_enc);
                 if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
                 if (klass.get() == self.rt.cRational or klass.get() == self.rt.cComplex) {
                     try object.freeze(self.rt, v.get());
                 }
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_STRUCT => {
                 const idx = try self.prepareEntry();
@@ -1182,7 +1218,7 @@ const Loader = struct {
                 if (len_i != @as(i64, @intCast(members.get().cast(RArray).len()))) {
                     return self.rt.raisef(self.rt.eTypeError, "struct {s} not compatible (struct size differs)", .{path});
                 }
-                _ = self.storeEntry(idx, v.get());
+                _ = try self.storeEntry(idx, v.get());
                 if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
                 var i: usize = 0;
                 while (i < members.get().cast(RArray).len()) : (i += 1) {
@@ -1215,7 +1251,7 @@ const Loader = struct {
                 if (self.rt.lookupConstant("Data")) |data| {
                     if (isSubclassOf(klass.get(), data)) try object.freeze(self.rt, v.get());
                 }
-                return self.leave(v.get(), false);
+                return self.leave(v.get(), partial);
             },
             TYPE_USRMARSHAL => {
                 const path = try self.readUnique();
@@ -1232,7 +1268,7 @@ const Loader = struct {
                 if (klass.get() == self.rt.cRational or klass.get() == self.rt.cComplex) {
                     try object.freeze(self.rt, v.get());
                 }
-                return self.leave(v.get(), false);
+                return self.leaveUser(v.get(), partial);
             },
             TYPE_USERDEF => {
                 const path = try self.readUnique();
@@ -1256,48 +1292,48 @@ const Loader = struct {
                 // `zone` string comes before the Time.
                 _ = try self.registerEntry(v.get());
                 if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
-                return self.leave(v.get(), false);
+                return self.leaveUser(v.get(), partial);
             },
             TYPE_CLASS => {
                 const idx = try self.prepareEntry();
                 const bytes = try self.readSizedBytesAlloc();
                 defer self.rt.mem.free(bytes);
                 const v = scope.holdRef(try self.path2classOnly(bytes));
-                _ = self.storeEntry(idx, v.get());
-                return self.leave(v.get(), false);
+                _ = try self.storeEntry(idx, v.get());
+                return self.leave(v.get(), partial);
             },
             TYPE_MODULE => {
                 const idx = try self.prepareEntry();
                 const bytes = try self.readSizedBytesAlloc();
                 defer self.rt.mem.free(bytes);
                 const v = scope.holdRef(try self.path2moduleOnly(bytes));
-                _ = self.storeEntry(idx, v.get());
-                return self.leave(v.get(), false);
+                _ = try self.storeEntry(idx, v.get());
+                return self.leave(v.get(), partial);
             },
             TYPE_MODULE_OLD => {
                 const idx = try self.prepareEntry();
                 const bytes = try self.readSizedBytesAlloc();
                 defer self.rt.mem.free(bytes);
                 const v = scope.holdRef(try self.path2class(bytes));
-                _ = self.storeEntry(idx, v.get());
-                return self.leave(v.get(), false);
+                _ = try self.storeEntry(idx, v.get());
+                return self.leave(v.get(), partial);
             },
             TYPE_SYMBOL => {
                 const sym = try self.readSymbolReal(ivp != null and ivp.?.*);
                 if (ivp) |p| p.* = false;
-                return self.leave(sym, false);
+                return self.leave(sym, partial);
             },
             TYPE_SYMLINK => {
                 if (ivp != null and ivp.?.*) {
                     return self.rt.raiseWith(self.rt.eArgumentError, "dump format error (symlink with encoding)");
                 }
-                return self.leave(try self.readSymlink(), false);
+                return self.readSymlink();
             },
             else => return self.rt.raisef(self.rt.eArgumentError, "dump format error(0x{x})", .{c}),
         }
     }
 
-    fn readRegexp(self: *Loader, klass_arg: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray)) Error!Value {
+    fn readRegexp(self: *Loader, klass_arg: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray), partial: bool) Error!Value {
         const scope = self.rt.newScope();
         defer scope.release();
         const klass = scope.holdRef(klass_arg);
@@ -1320,12 +1356,12 @@ const Loader = struct {
         if (klass.get() != self.rt.cRegexp) {
             v.get().header().setClass(self.rt.heap, klass.get());
         }
-        _ = self.storeEntry(idx, v.get());
+        _ = try self.storeEntry(idx, v.get());
         if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
-        return self.leave(v.get(), false);
+        return self.leave(v.get(), partial);
     }
 
-    fn readArray(self: *Loader, klass: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray)) Error!Value {
+    fn readArray(self: *Loader, klass: Value, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray), partial: bool) Error!Value {
         const len_i = try self.readLong();
         if (len_i < 0) {
             return self.rt.raiseWith(self.rt.eArgumentError, "negative array size (or size too big)");
@@ -1334,7 +1370,7 @@ const Loader = struct {
         const scope = self.rt.newScope();
         defer scope.release();
         const v = scope.hold(RArray, try RArray.init(self.rt, @min(len, 1024), klass));
-        _ = self.storeEntry(idx, v.get());
+        _ = try self.storeEntry(idx, v.get());
         if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
         for (0..len) |_| {
             const elem = try self.readObject();
@@ -1347,10 +1383,10 @@ const Loader = struct {
                 p.* = false;
             }
         }
-        return self.leave(v.get(), false);
+        return self.leave(v.get(), partial);
     }
 
-    fn readHash(self: *Loader, klass: Value, has_def: bool, by_id: bool, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray)) Error!Value {
+    fn readHash(self: *Loader, klass: Value, has_def: bool, by_id: bool, idx: usize, ivp: ?*bool, extmod: handle.Local(RArray), partial: bool) Error!Value {
         const len_i = try self.readLong();
         if (len_i < 0) {
             return self.rt.raiseWith(self.rt.eArgumentError, "negative hash size (or size too big)");
@@ -1360,7 +1396,7 @@ const Loader = struct {
         defer scope.release();
         const v = scope.hold(RHash, try RHash.init(self.rt, @min(len, 1024), klass));
         if (by_id) v.ptr().by_identity = true;
-        _ = self.storeEntry(idx, v.get());
+        _ = try self.storeEntry(idx, v.get());
         if (!extmod.get().isNil()) try self.extendWithModules(v.get(), extmod);
         for (0..len) |_| {
             const each = self.rt.newScope();
@@ -1380,7 +1416,7 @@ const Loader = struct {
                 p.* = false;
             }
         }
-        return self.leave(v.get(), false);
+        return self.leave(v.get(), partial);
     }
 };
 
@@ -1502,12 +1538,14 @@ pub fn primitiveLoad(rt: *Runtime, source_arg: Value, proc_arg: Value, freeze_ar
 
     const symbols = scope.hold(RArray, try RArray.init(rt, 16, rt.cArray));
     const data = scope.hold(RArray, try RArray.init(rt, 16, rt.cArray));
+    const partial = scope.hold(IdentityHash, try IdentityHash.init(rt, 8, Value.absent));
     var loader: Loader = .{
         .rt = rt,
         .src = src,
         .is_string = is_string,
         .symbols = symbols,
         .data = data,
+        .partial = partial,
         .proc = proc,
         .freeze = freeze_arg.isTruthy(),
     };
