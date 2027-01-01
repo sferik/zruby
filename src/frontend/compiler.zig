@@ -1654,6 +1654,13 @@ pub const Compiler = struct {
         return scan.found;
     }
 
+    /// `def foo(a = 1, ...)` takes its `...` as an anonymous `*`, `**` and `&`. Without
+    /// an optional to fill first, `...` leaves the arguments in the frame.
+    fn forwardsAnonymous(params: *const c.pm_parameters_node_t) bool {
+        const kr = params.*.keyword_rest orelse return false;
+        return c.PM_NODE_TYPE(kr) == c.PM_FORWARDING_PARAMETER_NODE and params.*.optionals.size > 0;
+    }
+
     /// A local no source names, for a parameter Prism gives none.
     fn appendParamLocals(cc: *Compiler, out: *std.ArrayList(Local), params: *const c.pm_parameters_node_t) !void {
         const positional = [_]struct { list: c.pm_node_list_t, rest: bool = false }{
@@ -1688,6 +1695,7 @@ pub const Compiler = struct {
                 try out.append(cc.allocator, if (kp.*.name != 0) .{ .name = cc.stringFromId(kp.*.name), .id = kp.*.name } else .{ .name = "**" });
             }
         }
+        if (forwardsAnonymous(params)) try out.appendSlice(cc.allocator, &.{ .{ .name = "*" }, .{ .name = "**" }, .{ .name = "&" } });
         if (params.*.block) |blk| {
             if (c.PM_NODE_TYPE(blk) == c.PM_BLOCK_PARAMETER_NODE) {
                 const bp: *const c.pm_block_parameter_node_t = @ptrCast(@alignCast(blk));
@@ -3623,7 +3631,10 @@ pub const Compiler = struct {
             keywords_list = &params.*.keywords;
             posts_list = &params.*.posts;
 
-            const forwarding = if (params.*.keyword_rest) |kr|
+            const anonymous = forwardsAnonymous(params);
+            // CRuby mixes up which is which.
+            if (anonymous and params.*.posts.size > 0) return cc.notImplemented(@ptrCast(params), "a required parameter between an optional one and `...`");
+            const forwarding = !anonymous and if (params.*.keyword_rest) |kr|
                 c.PM_NODE_TYPE(kr) == c.PM_FORWARDING_PARAMETER_NODE
             else
                 false;
@@ -3637,7 +3648,8 @@ pub const Compiler = struct {
                 else => return cc.notImplemented(kr, "a `**` parameter of this kind"),
             } else null;
             const is_implicit_rest = if (params.*.rest) |r| c.PM_NODE_TYPE(r) == c.PM_IMPLICIT_REST_NODE else false;
-            const has_real_rest = if (params.*.rest) |r| c.PM_NODE_TYPE(r) == c.PM_REST_PARAMETER_NODE else false;
+            const has_real_rest = anonymous or if (params.*.rest) |r| c.PM_NODE_TYPE(r) == c.PM_REST_PARAMETER_NODE else false;
+            const has_kwrest = anonymous or kwrest != null;
             // Parameter slots in `scope.local_vars`, matching `appendParamLocals` order,
             // so repeated `_` parameters keep distinct storage for bare `super` while
             // body references resolve to the first slot.
@@ -3646,10 +3658,10 @@ pub const Compiler = struct {
             const post_slot_base = rest_slot + @intFromBool(has_real_rest);
             const kw_slot_base = post_slot_base + params.*.posts.size;
             const kwrest_slot = kw_slot_base + params.*.keywords.size;
-            const blk_slot = kwrest_slot + @intFromBool(kwrest != null);
+            const blk_slot = kwrest_slot + @intFromBool(has_kwrest);
             // Keywords the dispatch binds past a rest or posts, or sweeps into a `**`
             // Hash, which it does at the call boundary into fixed slots.
-            const kw_tail = kwrest != null or
+            const kw_tail = has_kwrest or
                 (params.*.keywords.size > 0 and (has_real_rest or params.*.posts.size > 0));
 
             scope.arity = .{
@@ -3699,9 +3711,6 @@ pub const Compiler = struct {
 
             // `def foo(a, b = 1)`: read every optional's argument slot
             if (params.*.optionals.size > 0) {
-                if (forwarding)
-                    return cc.notImplemented(@ptrCast(params), "optional parameters with `...`");
-
                 const list = params.*.optionals.nodes[0..params.*.optionals.size];
                 const first_opt = param_base + params.*.requireds.size;
 
@@ -3839,8 +3848,8 @@ pub const Compiler = struct {
 
             // `def foo(**kw)`: the Hash the dispatch swept the undeclared keywords into,
             // in the slot after the declared ones.
-            if (kwrest) |kr| {
-                scope.kwrest_name = if (kr.*.name == 0) "**" else cc.stringFromId(kr.*.name);
+            if (has_kwrest) {
+                scope.kwrest_name = if (kwrest == null or kwrest.?.*.name == 0) "**" else cc.stringFromId(kwrest.?.*.name);
                 scope.kwrest_var = scope.local_vars[kwrest_slot];
                 try scope.writeVariable(scope.kwrest_var.?, scope.currentBlock(), try scope.pushGetParam(kw_first + params.*.keywords.size));
                 scope.arity.kw_rest = true;
@@ -3877,14 +3886,13 @@ pub const Compiler = struct {
                     // into one Array, then peel the trailing posts off its end.
                     // An anonymous `*` binds a hidden local named `*`, which `bar(*)`
                     // and a bare `super` read it back from.
-                    const rest_node = params.*.rest.?;
-                    const rest_name: []const u8 = switch (c.PM_NODE_TYPE(rest_node)) {
+                    const rest_name: []const u8 = if (params.*.rest) |rest_node| switch (c.PM_NODE_TYPE(rest_node)) {
                         c.PM_REST_PARAMETER_NODE => blk: {
                             const rp: *const c.pm_rest_parameter_node_t = @ptrCast(@alignCast(rest_node));
                             break :blk if (rp.*.name != 0) cc.stringFromId(rp.*.name) else "*";
                         },
                         else => return cc.notImplemented(rest_node, "a rest parameter of this kind"),
-                    };
+                    } else "*";
                     const rest_var = scope.local_vars[rest_slot];
 
                     const gathered = try scope.pushGatherRest(layout, @intCast(first), slots);
@@ -3937,6 +3945,14 @@ pub const Compiler = struct {
                 try scope.writeVariable(blk_var, scope.currentBlock(), try scope.pushEscapeBlock(passed));
             }
 
+            if (anonymous) {
+                scope.arity.has_block = true;
+                try scope.writeVariable(scope.local_vars[blk_slot], scope.currentBlock(), try scope.pushEscapeBlock(try scope.pushLoadBlockAs(false)));
+                // Next to each other, as there can be no posts or keywords.
+                scope.is_forwarding = true;
+                scope.forward_env = @intCast(rest_slot);
+            }
+
             // `...` forwards the block too.
             if (forwarding) {
                 try scope.writeVariable(.fwd_block, scope.currentBlock(), try scope.pushLoadBlock());
@@ -3956,7 +3972,7 @@ pub const Compiler = struct {
 
         // A block can't reach this frame's argument registers, so when one passes `...`
         // on, the args are reified here into hidden locals it can read.
-        if (scope.is_forwarding and node.*.body != null and forwardsFromBlock(node.*.body.?)) {
+        if (scope.is_forwarding and scope.forward_env == null and node.*.body != null and forwardsFromBlock(node.*.body.?)) {
             const gathered = try scope.pushGatherRest(scope.forward_ci.?, scope.forward_first, scope.forward_slots);
             const split = comptime primitive.indexOf(&primitive.table, "rb_forward_split_kw").?;
             const kw = try scope.pushInvokeBuiltin(split, "rb_forward_split_kw", &.{ gathered, scope.forward_ci.? });
