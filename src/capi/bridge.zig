@@ -1293,10 +1293,20 @@ fn callSuperCArgs(rt: *Runtime, entry: Value, id: SymbolId, recv: Value, c_args:
 }
 
 /// What `super` does when there is no method above the running one.
-fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize) Error!Value {
+fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize, kw_splat: bool) Error!Value {
+    if (kw_splat and c_args.len > 0 and toVal(rt, c_args[c_args.len - 1]).isHash()) {
+        if (rt.findMethodMissing(rt.vm.cextSelf())) |m| if (!Runtime.isDefaultMethodMissing(m.cast(RMethod).body())) {
+            const full = try rt.mem.alloc(usize, c_args.len + 1);
+            defer rt.mem.free(full);
+            full[0] = toC(rt, rt.id2sym(id));
+            @memcpy(full[1..], c_args);
+            rt.ec().miss = .{ .kind = .super };
+            return sendWithKeywords(rt, rt.vm.cextSelf(), .method_missing, full, rt.vm.cextBlock());
+        };
+    }
     const sp = rt.ec().sp;
     defer rt.ec().sp = sp;
-    return rt.callMissing(.{ .kind = .super, .self_call = true }, id, rt.vm.cextSelf(), try stageCArgs(rt, c_args), rt.vm.cextBlock());
+    return rt.callMissing(.{ .kind = .super }, id, rt.vm.cextSelf(), try stageCArgs(rt, c_args), rt.vm.cextBlock());
 }
 
 /// `obj.to_enum(meth, *c_args)`
@@ -1350,6 +1360,11 @@ pub export fn rb_check_funcall(c_recv: usize, mid: usize, argc: c_int, argv: ?[*
 }
 
 pub export fn rb_call_super(argc: c_int, argv: ?[*]const usize) callconv(.c) usize {
+    return callSuper(argc, argv, false);
+}
+
+/// `kw_splat` only reaches `method_missing` so far.
+fn callSuper(argc: c_int, argv: ?[*]const usize, kw_splat: bool) usize {
     const rt = getActiveRuntime();
     const cur_method = rt.vm.cextMethod();
     if (!cur_method.isHeapObject() or cur_method.header().bits.layout != .method) {
@@ -1357,16 +1372,16 @@ pub export fn rb_call_super(argc: c_int, argv: ?[*]const usize) callconv(.c) usi
     }
     const recv = rt.vm.cextSelf();
     const name = cur_method.cast(RMethod).name;
-    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv))));
-    const found = rt.findInstanceMethod(start, name) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv))));
+    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv), kw_splat)));
+    const found = rt.findInstanceMethod(start, name) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv), kw_splat)));
     const super_entry = unwrap(rt, rt.superCallee(rt.classOf(recv), start, found));
 
     // `superCallee` may allocate, so self and the block are read from the frame after it.
     return toC(rt, unwrap(rt, callSuperCArgs(rt, super_entry, name, rt.vm.cextSelf(), cArgs(argc, argv), rt.vm.cextBlock())));
 }
 
-pub export fn rb_call_super_kw(argc: c_int, argv: ?[*]const usize, _: c_int) callconv(.c) usize {
-    return rb_call_super(argc, argv);
+pub export fn rb_call_super_kw(argc: c_int, argv: ?[*]const usize, kw_splat: c_int) callconv(.c) usize {
+    return callSuper(argc, argv, kw_splat != 0);
 }
 
 pub export fn rb_class_new_instance(argc: c_int, argv: ?[*]const usize, c_klass: usize) callconv(.c) usize {
