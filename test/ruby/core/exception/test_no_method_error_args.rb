@@ -50,6 +50,12 @@ class TestNoMethodErrorArgs < ZRuby::TestCase
     assert_equal [], error { [@target].each(&:missing) }.args
   end
 
+  def test_args_with_method_missing_undefined
+    target = Class.new { undef_method :method_missing }.new
+    assert_equal [1], error { target.missing(1) }.args
+    assert_equal [1], error { target.send(:missing, 1) }.args
+  end
+
   def test_args_are_the_same_objects
     arg = Object.new
     assert_same arg, error { @target.missing(arg) }.args[0]

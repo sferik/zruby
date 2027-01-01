@@ -5088,12 +5088,12 @@ pub const Runtime = struct {
 
     pub fn findMethodMissing(self: *Runtime, recv: Value) ?Value {
         const class = self.classOf(recv);
-        var m = self.findInstanceMethod(class, .method_missing) orelse return null;
-        var def = m.cast(RMethod).body();
-        if (def.kind == .zsuper) {
-            m = self.resolveZSuper(class, m) orelse return null;
-            def = m.cast(RMethod).body();
-        }
+        var m = self.findInstanceMethod(class, .method_missing) orelse {
+            // Undefined, which leaves the default one to raise.
+            const default = self.findInstanceMethod(self.cBasicObject, .method_missing) orelse return null;
+            return if (isDefaultMethodMissing(default.cast(RMethod).body())) default else null;
+        };
+        if (m.cast(RMethod).body().kind == .zsuper) m = self.resolveZSuper(class, m) orelse return null;
         return m;
     }
 
@@ -5117,11 +5117,6 @@ pub const Runtime = struct {
 
     pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
         self.ec().miss = .{};
-        return self.raiseMissing(recv, id, .qnil);
-    }
-
-    pub fn raiseNoSuperMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
-        self.ec().miss = .{ .kind = .super, .self_call = true };
         return self.raiseMissing(recv, id, .qnil);
     }
 

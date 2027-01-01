@@ -3128,7 +3128,7 @@ pub const VM = struct {
                 try cc.bindForCallee(fp, info, iseq.callInfoSlice()[x.ci], &target, &def);
                 self.ec.sp = cc.sp;
                 const args = try RArray.init(self.rt, cc.given, self.rt.cArray);
-                for (0..cc.given) |i| args.cast(RArray).push(self.rt, cc.get(i)) catch unreachable;
+                for (0..cc.given) |i| args.cast(RArray).pushPresized(self.rt.heap, cc.get(i));
                 return self.rt.raiseMissing(regs[0], name, args);
             }
             const scope = self.rt.newScope();

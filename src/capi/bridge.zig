@@ -1292,6 +1292,13 @@ fn callSuperCArgs(rt: *Runtime, entry: Value, id: SymbolId, recv: Value, c_args:
     return rt.dispatchEntryWithBlock(entry, id, recv, try stageCArgs(rt, c_args), blk);
 }
 
+/// What `super` does when there is no method above the running one.
+fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize) Error!Value {
+    const sp = rt.ec().sp;
+    defer rt.ec().sp = sp;
+    return rt.callMissing(.{ .kind = .super, .self_call = true }, id, rt.vm.cextSelf(), try stageCArgs(rt, c_args), rt.vm.cextBlock());
+}
+
 /// `obj.to_enum(meth, *c_args)`
 fn toEnumCArgs(rt: *Runtime, obj: Value, meth: Value, c_args: []const usize) Error!Value {
     const to_enum = try rt.intern("to_enum");
@@ -1350,8 +1357,8 @@ pub export fn rb_call_super(argc: c_int, argv: ?[*]const usize) callconv(.c) usi
     }
     const recv = rt.vm.cextSelf();
     const name = cur_method.cast(RMethod).name;
-    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse raiseErr(rt, rt.raiseNoSuperMethod(recv, name));
-    const found = rt.findInstanceMethod(start, name) orelse raiseErr(rt, rt.raiseNoSuperMethod(recv, name));
+    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv))));
+    const found = rt.findInstanceMethod(start, name) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv))));
     const super_entry = unwrap(rt, rt.superCallee(rt.classOf(recv), start, found));
 
     // `superCallee` may allocate, so self and the block are read from the frame after it.
