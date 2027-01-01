@@ -508,7 +508,7 @@ class Hash
       i = at.saturating_succ
       k = Primitive.rb_hash_entry_key(self, at)
       v = Primitive.rb_hash_entry_value(self, at)
-      Primitive.rb_hash_entry_delete(self, at) if yield(k, v)
+      Primitive.rb_hash_entry_delete(self, at, rebuilds) if yield(k, v)
     end
     self
   end
@@ -535,7 +535,7 @@ class Hash
       i = at.saturating_succ
       k = Primitive.rb_hash_entry_key(self, at)
       v = Primitive.rb_hash_entry_value(self, at)
-      Primitive.rb_hash_entry_delete(self, at) unless yield(k, v)
+      Primitive.rb_hash_entry_delete(self, at, rebuilds) unless yield(k, v)
     end
     self
   end
@@ -570,7 +570,7 @@ class Hash
     while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
       i = at.saturating_succ
       v = Primitive.rb_hash_entry_value(self, at)
-      Primitive.rb_hash_entry_delete(self, at) if v.nil?
+      Primitive.rb_hash_entry_delete(self, at, rebuilds) if v.nil?
     end
     size == n ? nil : self
   end
@@ -690,7 +690,7 @@ class Hash
     while (at = Primitive.rb_hash_entry_next(self, i, bound, rebuilds))
       i = at.saturating_succ
       v = Primitive.rb_hash_entry_value(self, at)
-      Primitive.rb_hash_entry_set_value(self, at, yield(v))
+      Primitive.rb_hash_entry_set_value(self, at, rebuilds, yield(v))
     end
     self
   end
