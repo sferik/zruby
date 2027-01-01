@@ -1348,35 +1348,35 @@ pub const VLirFunction = struct {
         try positions.resize(mem, self.blocks.len);
         const ends = try mem.alloc(usize, self.blocks.len);
         defer mem.free(ends);
-        const term_pcs = try sa.alloc(?usize, self.blocks.len);
-        @memset(term_pcs, null);
 
+        // Emit each block followed immediately by its outgoing critical-edge stubs
+        // so forward edges stay forward jumps (backward jumps trigger interrupt checks).
+        var stub_cursor: usize = 0;
         for (self.blocks) |*b| {
             positions.items[b.id] = @intCast(out.currentPosition());
-            term_pcs[b.id] = try out.emitBlock(mem, b, intervals, block_entry_moves[b.id], block_exit_moves[b.id]);
-            ends[b.id] = out.currentPosition();
+            const term_pc = try out.emitBlock(mem, b, intervals, block_entry_moves[b.id], block_exit_moves[b.id]);
             std.debug.assert(out.split_cursor == out.split_moves.len or out.split_moves[out.split_cursor].pos >= b.to);
+
+            while (stub_cursor < edge_stubs.items.len and edge_stubs.items[stub_cursor].pred == b.id) : (stub_cursor += 1) {
+                const stub = edge_stubs.items[stub_cursor];
+                const stub_id: Target = @intCast(positions.items.len);
+                try positions.append(mem, @intCast(out.currentPosition()));
+                out.cur_origin = if (b.origins.items.len > 0) b.origins.items[b.origins.items.len - 1] else .none;
+                try out.emitParallel(mem, stub.moves);
+                try out.appendOp(mem, .{}, .{ .jump = .{ .target = stub.succ } });
+
+                switch (out.insns.items[term_pc.?]) {
+                    inline .brif, .brcmp, .brcmpi => |*x| {
+                        if (x.truthy == stub.succ) x.truthy = stub_id;
+                        if (x.falsy == stub.succ) x.falsy = stub_id;
+                    },
+                    else => unreachable,
+                }
+            }
+            ends[b.id] = out.currentPosition();
         }
         std.debug.assert(out.split_cursor == out.split_moves.len);
-
-        // Emit critical-edge stubs for split moves on multi-pred conditional edges.
-        for (edge_stubs.items) |stub| {
-            const stub_id: Target = @intCast(positions.items.len);
-            try positions.append(mem, @intCast(out.currentPosition()));
-            const pred = &self.blocks[stub.pred];
-            out.cur_origin = if (pred.origins.items.len > 0) pred.origins.items[pred.origins.items.len - 1] else .none;
-            try out.emitParallel(mem, stub.moves);
-            try out.appendOp(mem, .{}, .{ .jump = .{ .target = stub.succ } });
-
-            const pc = term_pcs[stub.pred].?;
-            switch (out.insns.items[pc]) {
-                inline .brif, .brcmp, .brcmpi => |*x| {
-                    if (x.truthy == stub.succ) x.truthy = stub_id;
-                    if (x.falsy == stub.succ) x.falsy = stub_id;
-                },
-                else => unreachable,
-            }
-        }
+        std.debug.assert(stub_cursor == edge_stubs.items.len);
 
         out.patchTargets(positions.items);
 
