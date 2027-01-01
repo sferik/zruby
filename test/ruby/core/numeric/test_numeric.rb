@@ -80,6 +80,23 @@ class TestNumeric < ZRuby::TestCase
     assert_equal [false] * 4, [1 >= Float::NAN, 1 <= Float::NAN, big >= Float::NAN, big <= Float::NAN]
   end
 
+  # Working out 10**(2**30) would take practically forever.
+  def test_floor_and_ceil_to_a_huge_power_of_ten
+    digits = -(2**30)
+    assert_equal [0, 0, 0, 0], [0, 1, 2**70, 1.5].map { |n| n.floor(digits) }
+    assert_equal [0, 0, 0, 0], [0, -1, -(2**70), -1.5].map { |n| n.ceil(digits) }
+    assert_equal [0, 0], [1.5.truncate(digits), -1.5.truncate(digits)]
+  end
+
+  def test_floor_and_ceil_around_the_size_of_the_number
+    big = 10**30
+    assert_equal [big, 0], [big.floor(-30), big.floor(-31)]
+    assert_equal [-big, 0], [(-big).ceil(-30), (-big).ceil(-31)]
+    assert_equal [big, big * 10], [big.ceil(-30), big.ceil(-31)]
+    assert_equal [-big, -big * 10], [(-big).floor(-30), (-big).floor(-31)]
+    assert_equal [0, 10**40, -10**40, 0], [1.floor(-40), 1.ceil(-40), -1.floor(-40), -1.ceil(-40)]
+  end
+
   def test_complex_does_not_inherit_real_only_methods
     c = Complex(1, 2)
     %i[% div divmod floor ceil modulo remainder round step truncate i positive? negative? < >].each do |m|

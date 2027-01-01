@@ -245,6 +245,7 @@ class Integer
   def floor ndigits = 0
     ndigits = ndigits_arg ndigits
     return self if ndigits >= 0
+    return 0 if self >= 0 && round_to_zero?(ndigits)
     f = 10 ** -ndigits
     self - self % f
   end
@@ -254,6 +255,7 @@ class Integer
   def ceil ndigits = 0
     ndigits = ndigits_arg ndigits
     return self if ndigits >= 0
+    return 0 if self <= 0 && round_to_zero?(ndigits)
     f = 10 ** -ndigits
     self + -self % f
   end
