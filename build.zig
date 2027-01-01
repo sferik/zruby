@@ -146,6 +146,7 @@ fn rbconfigSource(b: *std.Build, target: std.Build.ResolvedTarget, platform: Rub
         \\  CONFIG["rubylibprefix"] = CONFIG["libdir"] + "/zruby"
         \\  CONFIG["rubylibdir"] = CONFIG["rubylibprefix"] + "/" + CONFIG["ruby_version"]
         \\  CONFIG["archdir"] = CONFIG["rubylibdir"] + "/" + CONFIG["arch"]
+        \\  CONFIG["rubyarchdir"] = CONFIG["archdir"]
         \\  CONFIG["sitedir"] = CONFIG["rubylibprefix"] + "/site_ruby"
         \\  CONFIG["sitelibdir"] = CONFIG["sitedir"] + "/" + CONFIG["ruby_version"]
         \\  CONFIG["sitearchdir"] = CONFIG["sitelibdir"] + "/" + CONFIG["arch"]
@@ -792,7 +793,6 @@ fn builtinsDataSource(
     run.addArgs(&.{ "--exclude", ruby_version ++ "/prism/ffi.rb" });
     // Skip stdlib files we don't ship or that cannot load in ZRuby yet.
     for ([_][]const u8{
-        ruby_version ++ "/bundled_gems.rb",
         ruby_version ++ "/monitor.rb",
     }) |p| run.addArgs(&.{ "--exclude", p });
     for ([_][]const u8{
@@ -817,6 +817,12 @@ fn builtinsDataSource(
             "self_manager.rb",
             "cmd = [argv0, *ARGV]\n      unless File.executable?(argv0)",
             "cmd = defined?(::ZRuby::CLI) ? ::ZRuby::CLI.command_line.dup : [argv0, *ARGV]\n      if defined?(::ZRuby::CLI) || !File.executable?(argv0)",
+        },
+        // Don't wrap `Kernel#require` just to warn about gems missing from the Gemfile.
+        .{
+            "rubygems_integration.rb",
+            "Gem::BUNDLED_GEMS.replace_require(specs) if Gem::BUNDLED_GEMS.respond_to?(:replace_require)",
+            "nil",
         },
         // Precompiled platform gems are built against CRuby's ABI, so install
         // the source variant and compile it against ZRuby's headers.

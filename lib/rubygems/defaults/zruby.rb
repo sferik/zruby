@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 module Gem
+  autoload :BUNDLED_GEMS, "bundled_gems"
+
   module ZRubyEmbedded
     EMPTY_ARRAY = [].freeze
 
@@ -160,7 +162,8 @@ module Gem
     end
 
     def self.load_table
-      require_relative "zruby_gems" unless defined?(BUNDLED_GEMS)
+      # `Gem::BUNDLED_GEMS` is a different constant.
+      require_relative "zruby_gems" unless const_defined?(:BUNDLED_GEMS, false)
     end
 
     def self.bundled_stubs
