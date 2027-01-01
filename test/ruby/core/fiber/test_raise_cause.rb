@@ -81,6 +81,14 @@ class TestRaiseCause < ZRuby::TestCase
     end
   end
 
+  # As with Kernel#raise, the backtrace is set on the exception itself, before the copy.
+  def test_backtrace_for_a_frozen_exception
+    frozen = StandardError.new("frozen").freeze
+    in_fiber do |fiber|
+      assert_raise(FrozenError) { fiber.raise(frozen, frozen, ["a:1"]) }
+    end
+  end
+
   # CRuby makes the two cause each other here.
   def test_never_makes_a_cycle
     raise "first"
