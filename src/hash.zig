@@ -393,6 +393,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                 // live one is how that gets noticed instead of followed.
                 const t = it.hash.table.cast(StHash);
                 if (t.rebuilds_num != it.rebuilds or t.entries_bound != it.bound) {
+                    if (t.num_entries == 0) return null; // cleared, so nothing is left to walk
                     return error.HashModified;
                 }
                 const es = entries(t);
@@ -799,6 +800,8 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
             const new = fresh.get().cast(StHash);
             rebuildWith(new, old, old.entries_start, old.entries_bound);
             new.num_entries = old.num_entries;
+            // So a walk of `dest` notices, as in `clear`.
+            new.rebuilds_num = dest.ptr().table.cast(StHash).rebuilds_num + 1;
             if (comptime dispatches) {
                 dest.ptr().by_identity = orig.ptr().by_identity;
                 dest.ptr().has_default_proc = orig.ptr().has_default_proc;
@@ -1768,25 +1771,33 @@ pub fn primHashEntryValue(rt: *Runtime, hash_arg: Value, index: Value) Error!Val
     return (try liveEntry(rt, hash_arg, index)).value;
 }
 
-pub fn primHashEntrySetValue(rt: *Runtime, hash_arg: Value, index: Value, val: Value) Error!Value {
+/// Like `primHashEntryDelete`, this runs after a block that may have changed the Hash.
+/// It does nothing if the block already deleted the entry.
+pub fn primHashEntrySetValue(rt: *Runtime, hash_arg: Value, index: Value, rebuilds: Value, val: Value) Error!Value {
     const h = try expectHash(rt, hash_arg);
     if (h.isFrozen()) return rt.raiseFrozen(h);
     const i = try walkState(rt, index);
-    try h.cast(RHash).checkValue(rt, val);
-    if (!h.cast(RHash).setEntryValueAt(rt, i, val)) {
-        return rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
+    if (try sameEntries(rt, h, rebuilds)) {
+        try h.cast(RHash).checkValue(rt, val);
+        _ = h.cast(RHash).setEntryValueAt(rt, i, val);
     }
     return val;
 }
 
-pub fn primHashEntryDelete(rt: *Runtime, hash_arg: Value, index: Value) Error!Value {
+pub fn primHashEntryDelete(rt: *Runtime, hash_arg: Value, index: Value, rebuilds: Value) Error!Value {
     const h = try expectHash(rt, hash_arg);
     if (h.isFrozen()) return rt.raiseFrozen(h);
     const i = try walkState(rt, index);
-    if (!h.cast(RHash).deleteEntryAt(i)) {
-        return rt.raisef(rt.eRuntimeError, "hash entry {d} is not live", .{i});
-    }
+    if (try sameEntries(rt, h, rebuilds)) _ = h.cast(RHash).deleteEntryAt(i);
     return Value.qnil;
+}
+
+/// Whether an index from before a block ran still means the same entry. A rebuild moves
+/// entries, so after one it's an error, unless the Hash was just cleared.
+fn sameEntries(rt: *Runtime, h: Value, rebuilds: Value) Error!bool {
+    if (h.cast(RHash).rebuilds() == try walkState(rt, rebuilds)) return true;
+    if (h.cast(RHash).size() == 0) return false;
+    return RHash.raiseModified(rt);
 }
 
 fn liveEntry(rt: *Runtime, hash_arg: Value, index: Value) Error!RHash.Pair {
@@ -2981,24 +2992,22 @@ test "hash iterate: an insert that rebuilds is refused" {
     try testing.expectEqualStrings("can't add a new key into hash during iteration", ex.getMessage().?.slice());
 }
 
-test "hash iterate: clearing mid-walk is refused" {
+test "hash iterate: clearing mid-walk ends the walk" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Ruby allows `clear` during `each`, because it clears by deleting entry by entry
-    // when a walk is live. Ours swaps the table, so it has to be refused until
-    // something above knows to do the same.
-    const ex = try vm.expectRaises(mem, vm.eRuntimeError(),
+    try testing.expectEqual(Value.fromInt(1), try vm.evalString(mem,
         \\ h = {}
         \\ i = 0
         \\ while i < 8
         \\   h[i] = i
         \\   i = i + 1
         \\ end
-        \\ h.each { |k, v| h.clear }
-    );
-    try testing.expectEqualStrings("can't add a new key into hash during iteration", ex.getMessage().?.slice());
+        \\ calls = 0
+        \\ h.each { |k, v| calls += 1; h.clear }
+        \\ calls
+    ));
 }
 
 test "hash shift: finds the bin of an entry that is not in its home bin" {
