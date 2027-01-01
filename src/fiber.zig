@@ -11,6 +11,7 @@ const runtime = @import("runtime.zig");
 const Runtime = runtime.Runtime;
 const Error = runtime.Error;
 const RArray = @import("array.zig").RArray;
+const RHash = @import("hash.zig").RHash;
 const ThreadState = @import("thread.zig").ThreadState;
 const RThread = @import("thread.zig").RThread;
 
@@ -295,14 +296,31 @@ pub const RFiber = struct {
         return current(rt, currentThreadState(rt));
     }
 
-    /// `Primitive.rb_fiber_init(fiber, body)`: `body` takes the first resume's
-    /// arguments as one Array.
-    pub fn initPrimitive(rt: *Runtime, recv: Value, body: Value) Error!Value {
-        const f = try castFiber(rt, recv);
+    /// `Primitive.rb_fiber_init(fiber, body, inherit_storage)`.
+    pub fn initPrimitive(rt: *Runtime, recv: Value, body: Value, inherit_storage: Value) Error!Value {
+        const scope = rt.newScope();
+        defer scope.release();
+        const recv_h = scope.holdRef(recv);
+        const body_h = scope.holdRef(body);
+
+        const f = try castFiber(rt, recv_h.get());
         if (f.root or f.status != .created or f.body != Value.qnil) {
             return rt.raiseWith(rt.eFiberError, "fiber already initialized");
         }
-        rt.heap.writeRef(recv, &f.body, body);
+        rt.heap.writeRef(recv_h.get(), &f.body, body_h.get());
+        if (inherit_storage.isTruthy()) {
+            const cur = currentThreadState(rt);
+            const cur_fiber = if (cur.fiber_obj != Value.absent) cur.fiber_obj else cur.root_fiber_obj;
+            if (cur_fiber != Value.absent and cur_fiber.cast(Self).fields != Value.qundef) {
+                const storage_id = try rt.intern("@storage");
+                const cf = if (cur.fiber_obj != Value.absent) cur.fiber_obj else cur.root_fiber_obj;
+                const src_storage = try cf.readIvar(rt, storage_id);
+                if (!src_storage.isNil()) {
+                    const copied = scope.holdRef(try RHash.copy(rt, src_storage, rt.cHash));
+                    try recv_h.get().writeIvar(rt, storage_id, copied.get());
+                }
+            }
+        }
         return Value.qnil;
     }
 
@@ -476,6 +494,7 @@ pub const RFiber = struct {
 
     /// What `resume` hands a fiber waiting in `Fiber.yield`.
     fn pack(args: Value) Value {
+        if (args.isNil()) return .qnil;
         const items = args.cast(RArray).slice();
         return switch (items.len) {
             0 => .qnil,
@@ -572,7 +591,9 @@ pub const RFiber = struct {
     fn runBody(rt: *Runtime, ts: *ThreadState) Error!Value {
         const args = ts.transfer;
         ts.transfer = Value.absent;
-        return rt.vm.callBlock(ts.fiber_obj.cast(Self).body, &.{args});
+        const body = ts.fiber_obj.cast(Self).body;
+        if (args.isNil()) return rt.vm.callBlock(body, &.{});
+        return rt.dispatchArray(try rt.intern("call"), body, args, .qnil);
     }
 };
 

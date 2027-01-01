@@ -105,6 +105,8 @@ pub const Scheduler = struct {
     thread_stacks: FiberState.Sizes = .{},
     fiber_stacks: FiberState.Sizes = .{},
     pool: Pool = .{},
+    thread_pool: ?*ThreadState = null,
+    thread_pool_len: usize = 0,
     timeslicer: ?Timeslicer = null,
     /// Threads parked until another Ractor wakes them.
     remote_waits: usize = 0,
@@ -132,7 +134,11 @@ pub const Scheduler = struct {
     pub fn makeThread(self: *Scheduler, mem: std.mem.Allocator, rt: *Runtime, vm: *VM, rthread: Value, sizes: FiberState.Sizes) !*ThreadState {
         const root = try self.pool.acquire(rt, mem, sizes, threadEntry);
         errdefer self.pool.release(root);
-        const ts = try mem.create(ThreadState);
+        const ts = if (self.thread_pool) |recycled| blk: {
+            self.thread_pool = recycled.next;
+            self.thread_pool_len -= 1;
+            break :blk recycled;
+        } else try mem.create(ThreadState);
         ts.* = .{
             .rt = rt,
             .vm = vm,
@@ -621,9 +627,16 @@ pub const Scheduler = struct {
         const was_uninterruptible = ts.uninterruptible;
         ts.uninterruptible = true;
         ts.pending_interrupts = Value.absent;
-        if (rt.intern("release_mutexes")) |id| {
-            _ = rt.dispatch(id, ts.rthread, &.{}) catch {};
-        } else |_| {}
+        if (ts.rthread.cast(RThread).fields != Value.qundef) {
+            if (rt.intern("@mutexes")) |mv_id| {
+                const held = ts.rthread.readIvar(rt, mv_id) catch Value.qnil;
+                if (!held.isNil()) {
+                    if (rt.intern("release_mutexes")) |id| {
+                        _ = rt.dispatch(id, ts.rthread, &.{}) catch {};
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
         if (ts != sched.main) if (ts.rthread.cast(RThread).escaped) |esc| if (esc == error.RubyException) {
             if (rt.intern("handle_unhandled_exception")) |id| {
                 const exc = ts.rthread.cast(RThread).exception;
@@ -668,6 +681,7 @@ pub const Scheduler = struct {
 
     fn callBody(rt: *Runtime, ts: *ThreadState) Error!Value {
         const call = try rt.intern("call");
+        if (ts.args.isNil()) return rt.dispatch(call, ts.body, &.{});
         if (ts.kwargs.cast(RHash).size() == 0) return rt.dispatchArray(call, ts.body, ts.args, .qnil);
         const send_kw = try rt.intern("__send_kw");
         const zruby = rt.lookupConstant("ZRuby").?;
@@ -685,7 +699,15 @@ pub const Scheduler = struct {
         t.vm.ec = self.main.ec();
         t.rthread.cast(RThread).state = null;
 
-        t.deinit(t.rt.mem);
+        if (t.dead_fiber) |d| self.pool.release(d);
+        self.pool.release(t.root_fiber);
+        if (self.thread_pool_len < 16) {
+            t.next = self.thread_pool;
+            self.thread_pool = t;
+            self.thread_pool_len += 1;
+        } else {
+            t.rt.mem.destroy(t);
+        }
     }
 
     /// Move any thread blocked on `target` back to runnable.
@@ -804,6 +826,11 @@ pub const Scheduler = struct {
         self.wait_queues.deinit(mem);
         self.remote_keys.deinit(mem);
         if (self.sched_stack) |ss| ss.unmap();
+        while (self.thread_pool) |t| {
+            self.thread_pool = t.next;
+            mem.destroy(t);
+        }
+        self.thread_pool_len = 0;
         self.pool.deinit();
         self.reactor.deinit(mem);
     }

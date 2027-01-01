@@ -22,6 +22,7 @@ const Job = @import("blocking.zig").Job;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const FiberState = @import("fiber.zig").FiberState;
 const RFiber = @import("fiber.zig").RFiber;
+const RHash = @import("hash.zig").RHash;
 
 pub const RThread = struct {
     header: ObjectHeader,
@@ -95,19 +96,17 @@ pub const RThread = struct {
         return v.cast(Self);
     }
 
-    /// `Primitive.rb_thread_spawn(thread, body, args, kwargs, storage)`: create the
-    /// native thread state for the freshly allocated `Thread` running `body` (the
-    /// block, as a `Proc`). Installs `storage` (if non-nil) on its root fiber before
-    /// returning so the child cannot observe missing fiber storage if preempted.
-    /// False when the program is ending, and it's too late for another one.
-    pub fn spawnPrimitive(rt: *Runtime, recv: Value, body: Value, args: Value, kwargs: Value, storage: Value) Error!Value {
+    /// `Primitive.rb_thread_spawn(thread, body, args, kwargs)`: create the native
+    /// thread state for the freshly allocated `Thread` running `body` (the block, as
+    /// a `Proc`), inheriting custom `@group` and fiber `@storage` atomically before
+    /// returning. False when the program is ending, and it's too late for another one.
+    pub fn spawnPrimitive(rt: *Runtime, recv: Value, body: Value, args: Value, kwargs: Value) Error!Value {
         const scope = rt.newScope();
         defer scope.release();
         const recv_h = scope.holdRef(recv);
         const body_h = scope.holdRef(body);
         const args_h = scope.holdRef(args);
         const kwargs_h = scope.holdRef(kwargs);
-        const storage_h = scope.holdRef(storage);
 
         _ = try castThread(rt, recv_h.get());
         if (rt.scheduler.terminating) return Value.qfalse;
@@ -115,21 +114,36 @@ pub const RThread = struct {
         ts.args = args_h.get();
         ts.kwargs = kwargs_h.get();
         recv_h.get().cast(Self).state = ts;
+
+        const cur = rt.scheduler.current;
+        // Inherit custom ThreadGroup when the parent is not in the default group.
+        if (cur.rthread.cast(Self).fields != Value.qundef) {
+            const group_id = try rt.intern("@group");
+            const g = try cur.rthread.readIvar(rt, group_id);
+            if (!g.isNil()) try recv_h.get().writeIvar(rt, group_id, g);
+        }
+        // Fiber storage carries over atomically to the new thread's root fiber.
+        const cur_fiber = if (cur.fiber_obj != Value.absent) cur.fiber_obj else cur.root_fiber_obj;
+        if (cur_fiber != Value.absent and cur_fiber.cast(RFiber).fields != Value.qundef) {
+            const storage_id = try rt.intern("@storage");
+            const cf = if (cur.fiber_obj != Value.absent) cur.fiber_obj else cur.root_fiber_obj;
+            const src_storage = try cf.readIvar(rt, storage_id);
+            if (!src_storage.isNil()) {
+                const copied = scope.holdRef(try RHash.copy(rt, src_storage, rt.cHash));
+                const rf = scope.holdRef(try RFiber.rootFiber(rt, ts));
+                try rf.get().writeIvar(rt, storage_id, copied.get());
+            }
+        }
         // A new thread starts with its parent's `handle_interrupt` masks. The stack is
         // a fresh array (each thread pushes and pops its own); the masks are shared.
-        const parent = rt.scheduler.current.interrupt_masks;
+        const parent = cur.interrupt_masks;
         if (parent.isHeapObject() and parent.cast(RArray).len() > 0) {
             const n = parent.cast(RArray).len();
             const copy = try RArray.init(rt, n, rt.cArray);
             // `init` may have moved the parent's stack; re-read it.
-            const src = rt.scheduler.current.interrupt_masks.cast(RArray);
+            const src = cur.interrupt_masks.cast(RArray);
             for (0..n) |i| copy.cast(RArray).pushPresized(rt.heap, try src.get(@intCast(i)));
             ts.interrupt_masks = copy;
-        }
-        if (!storage_h.get().isNil()) {
-            const f = scope.holdRef(try RFiber.rootFiber(rt, ts));
-            const iv_id = try rt.intern("@storage");
-            try f.get().writeIvar(rt, iv_id, storage_h.get());
         }
         return Value.qtrue;
     }

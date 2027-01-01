@@ -44,37 +44,45 @@ class Thread
   #: (*untyped, **untyped) { (*untyped) -> untyped } -> Thread
   def self.new *args, **kwargs, &block
     raise ThreadError, "must be called with a block" if block.nil?
-    Primitive.send(self, :__spawn, args, kwargs, block)
+    t = allocate
+    Primitive.send(t, :adopt_report_on_exception, false) unless @@report_on_exception
+    raise ThreadError, "can't alloc thread" unless Primitive.rb_thread_spawn(t, block, args, kwargs)
+    t
   end
 
   # @frozen
   #: (*untyped, **untyped) { (*untyped) -> untyped } -> Thread
   def self.start *args, **kwargs, &block
     raise ArgumentError, "tried to create Proc object without a block" if block.nil?
-    Primitive.send(self, :__spawn, args, kwargs, block)
+    t = allocate
+    Primitive.send(t, :adopt_report_on_exception, false) unless @@report_on_exception
+    raise ThreadError, "can't alloc thread" unless Primitive.rb_thread_spawn(t, block, args, kwargs)
+    t
   end
 
   class << self
     alias fork start
-  end
 
-  # `block` becomes the thread body, running on its own green-thread stack when the
-  # current thread next yields (`join`/`pass`), and gets `args` and `kwargs`.
-  # @frozen
-  #: (Array, Hash, Proc) -> Thread
-  def self.__spawn args, kwargs, block
-    t = allocate
-    Primitive.send(t, :adopt_group, Thread.current.group)
-    Primitive.send(t, :adopt_report_on_exception, @@report_on_exception)
-    # Fiber storage carries over to the new thread's root fiber before spawn
-    # so preemption cannot run the child before its storage is installed.
-    storage = Primitive.send(Fiber.current, :storage_hash)
-    inherited = storage.nil? ? nil : {}.merge!(storage)
-    spawned = Primitive.rb_thread_spawn(t, block, args, kwargs, inherited)
-    raise ThreadError, "can't alloc thread" unless spawned
-    t
+    # @overload
+    #: () { () -> untyped } -> Thread
+    def new &block
+      raise ThreadError, "must be called with a block" if block.nil?
+      t = allocate
+      Primitive.send(t, :adopt_report_on_exception, false) unless Thread.report_on_exception
+      raise ThreadError, "can't alloc thread" unless Primitive.rb_thread_spawn(t, block, nil, nil)
+      t
+    end
+
+    # @overload
+    #: () { () -> untyped } -> Thread
+    def start &block
+      raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+      t = allocate
+      Primitive.send(t, :adopt_report_on_exception, false) unless Thread.report_on_exception
+      raise ThreadError, "can't alloc thread" unless Primitive.rb_thread_spawn(t, block, nil, nil)
+      t
+    end
   end
-  private_class_method :__spawn
 
   # Yields the caller's backtrace one location at a time, as caller_locations
   # would return it.
@@ -111,6 +119,10 @@ class Thread
   def join limit = nil
     ::Kernel.raise ThreadError, "Target thread must not be current thread" if equal?(Thread.current)
     ::Kernel.raise ThreadError, "Target thread must not be main thread" if equal?(Thread.main)
+    if limit.nil?
+      Primitive.rb_thread_join(self, nil)
+      return self
+    end
     Primitive.rb_thread_join(self, join_limit_ns(limit))
     alive? ? nil : self
   end

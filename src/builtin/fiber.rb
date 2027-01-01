@@ -4,14 +4,20 @@ class Fiber
   #: (?blocking: bool, ?storage: untyped) { (*untyped) -> untyped } -> void
   def initialize blocking: false, storage: true, &block
     ::Kernel.raise ArgumentError, "tried to create Proc object without a block" if block.nil?
-    @blocking_depth = blocking ? 1 : 0
-    @storage = if storage.equal?(true)
-      inherited = Primitive.send(Fiber.current, :storage_hash)
-      inherited.nil? ? nil : {}.merge!(inherited)
+    @blocking_depth = 1 if blocking
+    if storage.equal?(true)
+      Primitive.rb_fiber_init(self, block, true)
     else
-      Primitive.send(Fiber, :checked_storage, storage)
+      @storage = Primitive.send(Fiber, :checked_storage, storage)
+      Primitive.rb_fiber_init(self, block, false)
     end
-    Primitive.rb_fiber_init(self, proc { |args| block.call(*args) })
+  end
+
+  # @overload
+  #: () { (*untyped) -> untyped } -> void
+  def initialize &block
+    ::Kernel.raise ArgumentError, "tried to create Proc object without a block" if block.nil?
+    Primitive.rb_fiber_init(self, block, true)
   end
 
   # @frozen
@@ -63,6 +69,12 @@ class Fiber
     Primitive.rb_fiber_resume(self, args)
   end
 
+  # @overload
+  #: () -> untyped
+  def resume
+    Primitive.rb_fiber_resume(self, nil)
+  end
+
   # Switches to the fiber without making it return here: it carries on until it
   # transfers somewhere else, and when it ends, the thread's root fiber continues.
   # @frozen
@@ -71,10 +83,30 @@ class Fiber
     Primitive.rb_fiber_transfer(self, args)
   end
 
+  # @overload
+  #: () -> untyped
+  def transfer
+    Primitive.rb_fiber_transfer(self, nil)
+  end
+
   # @frozen
   #: (*untyped) -> untyped
   def self.yield *args
     Primitive.rb_fiber_yield(args.size <= 1 ? args[0] : args)
+  end
+
+  class << self
+    # @overload
+    #: () -> untyped
+    def yield
+      Primitive.rb_fiber_yield(nil)
+    end
+
+    # @overload
+    #: (untyped) -> untyped
+    def yield value
+      Primitive.rb_fiber_yield(value)
+    end
   end
 
   # @frozen
