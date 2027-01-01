@@ -1393,6 +1393,8 @@ pub const VM = struct {
         /// Trailing keywords were materialized into a positional Hash (or an empty
         /// `**{}` dropped) when `bind_call`/`send` consumed the leading argument.
         kw_consumed: bool = false,
+        /// The last argument is a Hash that was passed as keywords.
+        keywords_as_hash: bool = false,
 
         const window = lir.max_args - 1;
 
@@ -1783,6 +1785,7 @@ pub const VM = struct {
                     return;
                 }
                 self.set(last, try RHash.copy(vm.rt, src, vm.rt.cHash));
+                self.keywords_as_hash = true;
                 return;
             }
 
@@ -1803,6 +1806,7 @@ pub const VM = struct {
             }
             self.set(first, h.get());
             self.given = @intCast(first + 1);
+            self.keywords_as_hash = true;
             if (self.sp > self.base_sp) {
                 const over = overflowFor(self.given);
                 self.vm.ec.stack[self.base_sp + over] = Value.fromInt(@intCast(over));
@@ -2478,6 +2482,12 @@ pub const VM = struct {
     pub fn cextMethod(self: *VM) Value {
         const fp = self.ec.fp orelse return .qnil;
         return self.ec.stack[fp + frame_method];
+    }
+
+    /// Whether the running C method was called with keywords.
+    pub fn cextKeywords(self: *VM) bool {
+        const fp = self.ec.fp orelse return false;
+        return self.frameCall(fp).flags.keywords_as_hash;
     }
 
     pub fn cextSelf(self: *VM) Value {
@@ -3197,7 +3207,11 @@ pub const VM = struct {
                     return self.overflow();
                 }
                 self.ec.stack[sp + frame_prev_fp] = Value.fromInt(@intCast(fp));
-                self.ec.stack[sp + frame_ret_pc] = (FrameCall{ .pc = @intCast(pc + 1), .argc = given + 1 }).toValue();
+                self.ec.stack[sp + frame_ret_pc] = (FrameCall{
+                    .pc = @intCast(pc + 1),
+                    .argc = given + 1,
+                    .flags = .{ .keywords_as_hash = cc.keywords_as_hash },
+                }).toValue();
                 self.ec.stack[sp + frame_method] = target;
                 self.ec.stack[sp + frame_block] = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                 self.ec.stack[sp + frame_env] = Value.fromInt(@intCast(sp + frame_header_len));
@@ -5974,7 +5988,9 @@ const FrameCall = bitpack struct(u64) {
         /// A re-entry from inside an instruction that published its pc: backtraces
         /// walk on through `pc`, but nothing resumes there or decodes a call at it.
         reentry: bool = false,
-        _pad: u3 = 0,
+        /// A C method's last argument is a Hash that was passed as keywords.
+        keywords_as_hash: bool = false,
+        _pad: u2 = 0,
     };
 
     /// Where the caller resumes, plus one, or `0` at an entry boundary.
