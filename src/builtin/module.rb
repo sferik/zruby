@@ -25,6 +25,7 @@ class Module
   #   def public_instance_methods: (?boolish) -> Array
   #   def private_instance_methods: (?boolish) -> Array
   #   def protected_instance_methods: (?boolish) -> Array
+  #   def undefined_instance_methods: () -> Array[Symbol]
   #   def method_defined?: (interned, ?boolish, ?boolish) -> bool
   #   def public_method_defined?: (interned, ?boolish) -> bool
   #   def private_method_defined?: (interned, ?boolish) -> bool
@@ -67,13 +68,16 @@ class Module
   end
 
   # @frozen
-  #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
+  #: (*untyped) ?{ (untyped) -> untyped } -> untyped
   def module_eval *args, &blk
     if blk.nil?
       if args.empty? || args.size > 3
         raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
       end
-      return Primitive.rb_eval_under(self, args[0], args[1], args[2], true).call
+      code = Primitive.coerce_to(args[0], :str)
+      file = (args.size >= 2 && !args[1].nil?) ? Primitive.coerce_to(args[1], :str) : nil
+      line = (args.size >= 3) ? Primitive.coerce_to(args[2], :long) : nil
+      return Primitive.rb_eval_under(self, code, file, line, true).call
     end
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
     Primitive.rb_module_exec(self, blk).call(self)
@@ -88,13 +92,16 @@ class Module
   # Not an alias of `module_eval`: the string form reads the locals of the frame
   # that called it, so it can't go through another method.
   # @frozen
-  #: (?String, ?String?, ?Integer?) ?{ (untyped) -> untyped } -> untyped
+  #: (*untyped) ?{ (untyped) -> untyped } -> untyped
   def class_eval *args, &blk
     if blk.nil?
       if args.empty? || args.size > 3
         raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
       end
-      return Primitive.rb_eval_under(self, args[0], args[1], args[2], true).call
+      code = Primitive.coerce_to(args[0], :str)
+      file = (args.size >= 2 && !args[1].nil?) ? Primitive.coerce_to(args[1], :str) : nil
+      line = (args.size >= 3) ? Primitive.coerce_to(args[2], :long) : nil
+      return Primitive.rb_eval_under(self, code, file, line, true).call
     end
     raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 0)" unless args.empty?
     Primitive.rb_module_exec(self, blk).call(self)
