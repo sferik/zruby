@@ -32,6 +32,7 @@ class Exception
       end
       ::Kernel.raise TypeError, "exception object expected" unless exc.is_a?(Exception)
       exc.set_backtrace(args[2]) if args.size == 3
+      exc = exc.dup if exc.frozen?
       Primitive.rb_exc_set_cause(exc, has_cause, cause)
       exc
     end

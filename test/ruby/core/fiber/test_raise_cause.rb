@@ -71,6 +71,16 @@ class TestRaiseCause < ZRuby::TestCase
     end
   end
 
+  def test_copies_a_frozen_exception
+    frozen = StandardError.new("frozen").freeze
+    both do |where|
+      error = where.call { |target| target.raise(frozen, cause: CAUSE) }
+      assert_equal "frozen", error.message
+      assert_same CAUSE, error.cause
+      assert_nil frozen.cause
+    end
+  end
+
   # CRuby makes the two cause each other here.
   def test_never_makes_a_cycle
     raise "first"
