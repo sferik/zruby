@@ -51,4 +51,86 @@ class TestIOPopenFork < ZRuby::TestCase
     io.close
     assert_equal 5, $?.exitstatus
   end
+
+  def test_the_read_write_modes_connect_both_directions
+    ["r+", "w+", "a+", "r+b", IO::RDWR].each do |mode|
+      result = IO.popen("-", mode) do |io|
+        if io
+          io.write "hello"
+          io.close_write
+          [io.read, io.pid.class]
+        else
+          print $stdin.read.upcase
+        end
+      end
+      assert_equal ["HELLO", Integer], result
+      assert_equal 0, $?.exitstatus
+    end
+  end
+
+  def test_a_conversation_with_the_child
+    IO.popen("-", "r+") do |io|
+      if io
+        3.times do |i|
+          io.puts i
+          assert_equal "#{i * 2}\n", io.gets
+        end
+        io.close_write
+        assert_nil io.gets
+      else
+        $stdout.sync = true
+        while (line = $stdin.gets) do puts line.to_i * 2 end
+      end
+    end
+  end
+
+  def test_the_child_does_not_hold_back_what_it_prints
+    sync = $stdout.sync
+    $stdout.sync = false
+    synced = IO.popen("-", "r+") do |io|
+      if io
+        io.gets
+      else
+        puts $stdout.sync
+        $stdin.gets
+      end
+    end
+    assert_equal "true\n", synced
+  ensure
+    $stdout.sync = sync
+  end
+
+  def test_the_one_way_modes
+    assert_equal "out", IO.popen("-", "r") { |io| io ? io.read : print("out") }
+    reader, writer = IO.pipe
+    IO.popen("-", "w") { |io| io ? io.write("in") : writer.syswrite($stdin.read.upcase) }
+    writer.close
+    assert_equal "IN", reader.read
+  ensure
+    reader&.close
+  end
+
+  def test_the_stdio_of_the_child_is_blocking
+    assert_equal "[false, false]", IO.popen("-", "r+") { |io| io ? io.read : print([$stdin.nonblock?, $stdout.nonblock?].inspect) }
+    assert_equal "false", IO.popen("-") { |io| io ? io.read : print($stdout.nonblock?.inspect) }
+  end
+
+  def test_the_child_can_exec_a_program
+    { "r+" => "through cat", "w" => nil }.each do |mode, expected|
+      reader, writer = IO.pipe
+      io = IO.popen("-", mode)
+      if io.nil?
+        $stdout.reopen(writer) if mode == "w"
+        exec "cat"
+      end
+      writer.close
+      io.write "through cat"
+      io.close_write
+      assert_equal expected, io.read if expected
+      io.close unless io.closed?
+      assert_equal 0, $?.exitstatus
+      assert_equal expected ? "" : "through cat", reader.read
+      reader.close
+    end
+  end
 end

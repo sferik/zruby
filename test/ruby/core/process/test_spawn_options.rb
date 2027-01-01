@@ -109,6 +109,21 @@ class TestProcessSpawnOptions < ZRuby::TestCase
     w.close
   end
 
+  # The flag is shared by every copy of the descriptor. If a child cleared it while another
+  # thread here was reading, that read would block every thread.
+  def test_inherited_stdio_stays_nonblocking_for_the_parent
+    runs = [-> { exec "true" }, -> { Process.wait spawn("true"); exit!(true) }]
+    runs.each do |run|
+      r, w = IO.pipe
+      Process.wait(fork { $stdin.reopen(r); run.call })
+      assert_equal true, $?.success?
+      assert_equal true, r.nonblock?
+    ensure
+      r.close
+      w.close
+    end
+  end
+
   def test_out_of_descriptors
     pid = fork do
       Process.setrlimit(:NOFILE, 40)

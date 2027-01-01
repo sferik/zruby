@@ -3125,11 +3125,16 @@ fn tuple(rt: *Runtime, items: []const Value) Error!Value {
     return arr;
 }
 
-pub fn builtinIoPipe(rt: *Runtime) Error!Value {
+/// `Primitive.rb_builtin_io_pipe(duplex)`: two connected descriptors. The first one reads
+/// what is written to the second, and with `duplex`, also the other way around.
+pub fn builtinIoPipe(rt: *Runtime, duplex: Value) Error!Value {
     var fds: [2]i32 = undefined;
     var attempt: u8 = 0;
     while (true) {
-        const rc = std.c.pipe(&fds);
+        const rc = if (duplex.isTruthy())
+            std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds)
+        else
+            std.c.pipe(&fds);
         if (rc == 0) break;
 
         const e = std.c.errno(rc);
@@ -3251,6 +3256,8 @@ pub fn builtinIoForFd(rt: *Runtime, klass: Value, fd_or_io: Value, mode_arg: Val
     rio.readable = oflag.ACCMODE != .WRONLY;
     rio.writable = oflag.ACCMODE != .RDONLY;
     rio.pid = pid;
+    // Only `IO.popen` has a child here, and a socketpair to it if it's read-write.
+    rio.duplex = pid > 0 and rio.readable and rio.writable;
     return io_v;
 }
 
