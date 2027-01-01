@@ -154,7 +154,13 @@ fn mainDefineMethod(rt: *Runtime, _: Value, args: []const Value) Error!Value {
 
 pub fn methodMissingDefault(rt: *Runtime, recv: Value, args: []const Value) Error!Value {
     if (args.len == 0 or !args[0].isSymbol()) return rt.raiseWith(rt.eArgumentError, "no method name given");
-    return rt.raiseNoMethod(recv, try rt.symToId(args[0]));
+    const scope = rt.newScope();
+    defer scope.release();
+    const r = scope.holdRef(recv);
+    const id = try rt.symToId(args[0]);
+    const rest = scope.holdRef(try rt.newArray(args.len - 1));
+    for (args[1..]) |a| try rest.get().cast(RArray).push(rt, a);
+    return rt.raiseMissing(r.get(), id, rest.get());
 }
 
 pub const AllocFn = *const fn (*Runtime, Value) Error!Value;
@@ -3998,14 +4004,21 @@ pub const Runtime = struct {
 
     pub fn dispatchWithBlock(self: *Runtime, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
         const mv = self.findMethod(recv, id) orelse {
-            const mm = self.findMethodMissing(recv) orelse return self.raiseNoMethod(recv, id);
-            const full = try self.mem.alloc(Value, args.len + 1);
-            defer self.mem.free(full);
-            full[0] = self.id2sym(id);
-            @memcpy(full[1..], args);
-            return self.dispatchEntryWithBlock(mm, .method_missing, recv, full, blk);
+            return self.callMissing(.{}, id, recv, args, blk);
         };
         return self.dispatchEntryWithBlock(mv, id, recv, args, blk);
+    }
+
+    /// Calls `recv.method_missing(id, *args, &blk)`.
+    pub fn callMissing(self: *Runtime, miss: ExecutionContext.Miss, id: SymbolId, recv: Value, args: []const Value, blk: Value) Error!Value {
+        self.ec().miss = miss;
+        const mm = self.findMethodMissing(recv) orelse return self.raiseMissing(recv, id, .qnil);
+        const sp = self.ec().sp;
+        defer self.ec().sp = sp;
+        const full = try self.stageArgs(args.len + 1);
+        full[0] = self.id2sym(id);
+        @memcpy(full[1..], args);
+        return self.dispatchEntryWithBlock(mm, .method_missing, recv, full, blk);
     }
 
     /// Calls `recv.id(*ary, &blk)`.
@@ -4087,9 +4100,12 @@ pub const Runtime = struct {
             .send, .public_send => {
                 if (args.len == 0) return self.raiseArityAtLeast(0, 1);
                 const target = try self.nameArgToId(args[0]);
-                const found = self.findMethod(recv, target) orelse return self.raiseNoMethod(recv, target);
-                if (def.kind == .public_send and found.cast(RMethod).visibility != .public) {
-                    return self.raiseHiddenMethod(recv, target, found.cast(RMethod).visibility);
+                const found = self.findMethod(recv, target) orelse {
+                    return self.callMissing(.{ .self_call = def.kind == .send }, target, recv, args[1..], blk);
+                };
+                const visibility = found.cast(RMethod).visibility;
+                if (def.kind == .public_send and visibility != .public) {
+                    return self.callMissing(.{ .kind = if (visibility == .private) .private else .protected }, target, recv, args[1..], blk);
                 }
                 return self.dispatchEntryWithBlock(found, target, recv, args[1..], blk);
             },
@@ -4103,18 +4119,7 @@ pub const Runtime = struct {
                 const m = recv.cast(@import("method.zig").RMethodObj);
                 return self.dispatchEntryWithBlock(m.entry, m.entry.cast(RMethod).name, args[0], args[1..], blk);
             },
-            .missing => {
-                const scope = self.newScope();
-                defer scope.release();
-                const r = scope.holdRef(recv);
-                const b = scope.holdRef(blk);
-                const mm = self.findMethodMissing(r.get()) orelse return self.raiseNoMethod(r.get(), id);
-                const full = try self.mem.alloc(Value, args.len + 1);
-                defer self.mem.free(full);
-                full[0] = self.id2sym(id);
-                @memcpy(full[1..], args);
-                return self.dispatchEntryWithBlock(mm, .method_missing, r.get(), full, b.get());
-            },
+            .missing => return self.callMissing(.{}, id, recv, args, blk),
             .zsuper => unreachable, // `resolveZSuper` returns no such entry
         }
     }
@@ -5037,23 +5042,30 @@ pub const Runtime = struct {
         }
     }
 
-    fn raiseNameError(self: *Runtime, comptime class_field: []const u8, msg_slice: []const u8, id: SymbolId, recv_in: Value) Error {
+    fn raiseNameError(self: *Runtime, comptime class_field: []const u8, msg_slice: []const u8, id: SymbolId, recv_in: Value, args_in: Value) Error {
         const scope = self.newScope();
         defer scope.release();
         const recv = scope.holdRef(recv_in);
+        const args = scope.holdRef(args_in);
         const msg = scope.holdRef(try self.newString(msg_slice));
         const exc = scope.holdRef(try @import("exception.zig").RException.init(self, @field(self, class_field), msg.get()));
         const id_name = try self.intern("@name");
         try exc.get().writeIvar(self, id_name, self.id2sym(id));
         const id_recv = try self.intern("@receiver");
         try exc.get().writeIvar(self, id_recv, recv.get());
+        if (self.isKindOf(exc.get(), self.eNoMethodError)) {
+            const id_args = try self.intern("@args");
+            try exc.get().writeIvar(self, id_args, args.get());
+            const id_private_call = try self.intern("@private_call");
+            try exc.get().writeIvar(self, id_private_call, Value.fromBool(self.ec().miss.self_call));
+        }
         return self.raiseException(exc.get());
     }
 
     /// `NoMethodError` worded as CRuby words it, `prefix` naming the kind of miss. The
     /// receiver half is CRuby's `%3$s%4$s` (`rb_make_no_method_exception`): named by what
     /// it is where that reads better than naming its class.
-    fn raiseNoMethodAs(self: *Runtime, comptime class_field: []const u8, comptime prefix: []const u8, recv: Value, id: SymbolId) Error {
+    fn raiseNoMethodAs(self: *Runtime, comptime class_field: []const u8, comptime prefix: []const u8, recv: Value, id: SymbolId, args: Value) Error {
         const name = self.shared.symbols.nameOf(id);
         var buf: [128]u8 = undefined;
         const msg = if (recv == Value.qnil)
@@ -5073,7 +5085,7 @@ pub const Runtime = struct {
         else
             try std.fmt.allocPrint(self.mem, prefix ++ " '{s}' for an instance of {s}", .{ name, self.nameOfClassOf(recv) });
         defer self.mem.free(msg);
-        return self.raiseNameError(class_field, msg, id, recv);
+        return self.raiseNameError(class_field, msg, id, recv, args);
     }
 
     /// An object with its own singleton class is named in errors by its address, not
@@ -5085,28 +5097,36 @@ pub const Runtime = struct {
 
     pub fn findMethodMissing(self: *Runtime, recv: Value) ?Value {
         const class = self.classOf(recv);
-        var m = self.findInstanceMethod(class, .method_missing) orelse return null;
-        var def = m.cast(RMethod).body();
-        if (def.kind == .zsuper) {
-            m = self.resolveZSuper(class, m) orelse return null;
-            def = m.cast(RMethod).body();
-        }
-        if (def.kind == .native and def.func() == @intFromPtr(comptime nativeWrap(methodMissingDefault).func)) return null;
+        var m = self.findInstanceMethod(class, .method_missing) orelse {
+            // Undefined, which leaves the default one to raise.
+            const default = self.findInstanceMethod(self.cBasicObject, .method_missing) orelse return null;
+            return if (isDefaultMethodMissing(default.cast(RMethod).body())) default else null;
+        };
+        if (m.cast(RMethod).body().kind == .zsuper) m = self.resolveZSuper(class, m) orelse return null;
         return m;
     }
 
+    pub fn isDefaultMethodMissing(def: *const RMethodDef) bool {
+        return def.kind == .native and def.func() == @intFromPtr(comptime nativeWrap(methodMissingDefault).func);
+    }
+
+    /// The error for the call in `ec.miss`. `args` is an Array of its arguments, or nil if
+    /// they aren't known.
+    pub fn raiseMissing(self: *Runtime, recv: Value, id: SymbolId, args: Value) Error {
+        return switch (self.ec().miss.kind) {
+            .undefined => self.raiseNoMethodAs("eNoMethodError", "undefined method", recv, id, args),
+            // A bare name, `foo`, that is neither a local nor a method.
+            .name => self.raiseNoMethodAs("eNameError", "undefined local variable or method", recv, id, args),
+            // `super` found no method above the running entry (`../ruby/vm_eval.c:995`).
+            .super => self.raiseNoMethodAs("eNoMethodError", "super: no superclass method", recv, id, args),
+            .private => self.raiseHiddenMethod(recv, id, .private, args),
+            .protected => self.raiseHiddenMethod(recv, id, .protected, args),
+        };
+    }
+
     pub fn raiseNoMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
-        return self.raiseNoMethodAs("eNoMethodError", "undefined method", recv, id);
-    }
-
-    /// A bare name, `foo`, that is neither a local nor a method.
-    pub fn raiseUndefinedName(self: *Runtime, recv: Value, id: SymbolId) Error {
-        return self.raiseNoMethodAs("eNameError", "undefined local variable or method", recv, id);
-    }
-
-    /// `super` found no method above the running entry (`../ruby/vm_eval.c:995`).
-    pub fn raiseNoSuperMethod(self: *Runtime, recv: Value, id: SymbolId) Error {
-        return self.raiseNoMethodAs("eNoMethodError", "super: no superclass method", recv, id);
+        self.ec().miss = .{};
+        return self.raiseMissing(recv, id, .qnil);
     }
 
     /// `super` in a class body, a module body, or `eval` — the frame's entry carries
@@ -5117,7 +5137,7 @@ pub const Runtime = struct {
 
     /// `NoMethodError` for a private method reached through a non-`self` receiver,
     /// worded as CRuby words it.
-    pub fn raiseHiddenMethod(self: *Runtime, recv: Value, id: SymbolId, visibility: RMethod.Visibility) Error {
+    fn raiseHiddenMethod(self: *Runtime, recv: Value, id: SymbolId, visibility: RMethod.Visibility, args: Value) Error {
         const vis = @tagName(visibility);
         const name = self.shared.symbols.nameOf(id);
         var buf: [128]u8 = undefined;
@@ -5130,7 +5150,7 @@ pub const Runtime = struct {
         else
             try std.fmt.allocPrint(self.mem, "{s} method '{s}' called for an instance of {s}", .{ vis, name, self.nameOfClassOf(recv) });
         defer self.mem.free(msg);
-        return self.raiseNameError("eNoMethodError", msg, id, recv);
+        return self.raiseNameError("eNoMethodError", msg, id, recv, args);
     }
 
     /// `FrozenError`, naming `recv`'s class and what it inspects as. That runs Ruby, and what
