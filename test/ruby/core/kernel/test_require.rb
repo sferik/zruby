@@ -114,6 +114,16 @@ class TestKernelRequire < ZRuby::TestCase
     assert "é".unicode_normalized?(:nfc)
   end
 
+  def test_cgi_stub_warns_at_the_require
+    Dir.mktmpdir do |dir|
+      file = File.join(dir, "main.rb")
+      File.write file, "\nrequire 'cgi'\nputs CGI.escape('a b')\n"
+      out = IO.popen([RbConfig.ruby, "-w", file], err: [:child, :out], &:read)
+      assert out.include?("#{file}:2: warning: CGI library is removed from Ruby 4.0."), out
+      assert out.end_with?("a+b\n"), out
+    end
+  end
+
   # Keep in-process RubyGems loading isolated in subprocesses so tests that assume
   # pre-RubyGems boot state remain independent of alphabetical test order.
   def test_embedded_bundled_gems_specs_and_overrides

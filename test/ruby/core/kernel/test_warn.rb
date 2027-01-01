@@ -23,6 +23,27 @@ class TestKernelWarnUplevel < ZRuby::TestCase
     end
   end
 
+  def test_warn_uplevel_counts_builtin_frames
+    line = __LINE__ + 6
+    assert_warning(
+      "#{__FILE__}:#{line + 1}: warning: 0\n",
+      "#{__FILE__}:#{line}: warning: 1\n",
+      "#{__FILE__}:#{line}: warning: 2\n",
+    ) do
+      [1].each do
+        3.times { |i| i == 0 ? warn("0", uplevel: 0) : nil }
+        warn "1", uplevel: 1
+        warn "2", uplevel: 2
+      end
+    end
+  end
+
+  def test_level_past_the_stack
+    level = 2**62 - 1
+    assert_warning("warning: far\n") { warn "far", uplevel: level }
+    assert_nil caller_locations(level)
+  end
+
   def test_warn_uplevel_skips_rubygems_require
     require "rubygems"
     Dir.mktmpdir do |dir|

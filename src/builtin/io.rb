@@ -1643,7 +1643,7 @@ module Kernel
     else
       level = Primitive.coerce_to(uplevel, :long)
       raise ArgumentError, "negative level (#{level})" if level < 0
-      loc = Primitive.rb_caller_locations(level, true)
+      loc = Primitive.rb_caller_locations(level + 1, true)
       loc ? "#{loc[0]}:#{loc[1]}: warning: " : "warning: "
     end
     msgs.flatten.each do |msg|
