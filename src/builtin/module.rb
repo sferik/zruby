@@ -75,7 +75,7 @@ class Module
         raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
       end
       code = Primitive.coerce_to(args[0], :str)
-      file = (args.size >= 2 && !args[1].nil?) ? Primitive.coerce_to(args[1], :str) : nil
+      file = (args.size >= 2 && !nil.equal?(args[1])) ? Primitive.coerce_to(args[1], :str) : nil
       line = (args.size >= 3) ? Primitive.coerce_to(args[2], :long) : nil
       return Primitive.rb_eval_under(self, code, file, line, true).call
     end
@@ -99,7 +99,7 @@ class Module
         raise ArgumentError, "wrong number of arguments (given #{args.size}, expected 1..3)"
       end
       code = Primitive.coerce_to(args[0], :str)
-      file = (args.size >= 2 && !args[1].nil?) ? Primitive.coerce_to(args[1], :str) : nil
+      file = (args.size >= 2 && !nil.equal?(args[1])) ? Primitive.coerce_to(args[1], :str) : nil
       line = (args.size >= 3) ? Primitive.coerce_to(args[2], :long) : nil
       return Primitive.rb_eval_under(self, code, file, line, true).call
     end

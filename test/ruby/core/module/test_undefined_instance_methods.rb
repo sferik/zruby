@@ -15,6 +15,18 @@ class TestUndefinedInstanceMethods < ZRuby::TestCase
     assert_equal [:b], klass.undefined_instance_methods
   end
 
+  def test_leaves_out_what_a_superclass_undefines
+    parent = Class.new do
+      def a = 1
+      undef_method :a
+    end
+    child = Class.new(parent) do
+      def b = 1
+      undef_method :b
+    end
+    assert_equal [:b], child.undefined_instance_methods
+  end
+
   def test_leaves_out_what_a_prepended_module_undefines
     klass = Class.new do
       def a = 1

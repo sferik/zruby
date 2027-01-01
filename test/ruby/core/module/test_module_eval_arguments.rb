@@ -12,6 +12,17 @@ class TestModuleEvalArguments < ZRuby::TestCase
     assert_equal 2, target.module_eval("__LINE__", "f.rb", 2.9)
   end
 
+  class Basic < BasicObject
+    def initialize(string) = @string = string
+    def to_str = @string
+  end
+
+  def test_converts_a_basic_object
+    target = Module.new
+    assert_equal "f.rb", target.module_eval(Basic.new("__FILE__"), Basic.new("f.rb"))
+    assert_equal "f.rb", target.class_eval(Basic.new("__FILE__"), Basic.new("f.rb"))
+  end
+
   def test_type_errors
     target = Module.new
     assert_raise(TypeError) { target.module_eval(1) }
