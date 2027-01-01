@@ -3506,7 +3506,7 @@ pub const VM = struct {
             const lead = cc.given - 1;
             const items = regs[lir.arg(@intCast(cc.given))].cast(RArray).slice();
             const total = lead + items.len;
-            if (total + 1 > FrameCall.max_argc or sp_in + total + 1 > self.ec.stack.len) return self.overflow();
+            if (total + 1 > FrameCall.max_argc or sp_in + CallConv.overflowFor(total) + 1 > self.ec.stack.len) return self.overflow();
             // What doesn't fit in registers goes on the stack. The site has no
             // `dropargs`, so `leave` pops it.
             try cc.setCalleeSlots(total);
