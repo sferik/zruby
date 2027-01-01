@@ -20,6 +20,36 @@ const Value = @import("../value.zig").Value;
 const PassLog = @import("../printers/iongraph.zig").PassLog;
 const BitMap = std.DynamicBitSetUnmanaged;
 
+/// Live range of a virtual (or fixed) register, plus its flat split family.
+///
+/// When an interval is split, `parent` (in `intervals[]`) keeps the prefix and
+/// owns a sorted list of all pieces (`split_children`). Every child points
+/// straight back to `parent` (never a tree) and shares `canonical_spill_slot`:
+///
+///   parent.split(25), then parent.split(9):
+///     pos:    4         9   10      22      25      28  30
+///     parent: [4,  9)   uses: [4]      -> r0
+///     mid:    [9,  25)  uses: [10, 22] -> slot 0  (move @ 9:  r0 -> slot 0)
+///     tail:   [25, 30)  uses: [28]     -> r1      (move @ 25: slot 0 -> r1)
+///
+///   intervals[] (caller-owned)              heap (ScanResult.children)
+///   +----------------------------------+
+///   | parent (v1)                      |
+///   |  ranges: [4, 9), assigned: r0    |
+///   |  canonical_spill_slot: 0 <-------+--------+ (shared by spilled pieces)
+///   |  split_parent: null              |        |
+///   |  split_children (sorted by from):|        |
+///   |   [0] -> parent [4,  9)          |        |
+///   |   [1] -> mid    [9,  25) --------+--> +---+----------------------+
+///   |   [2] -> tail   [25, 30) -----+  |    | mid: [9, 25), slot 0     |
+///   +-------------------------------+--+    |  split_parent -> parent  |
+///       ^                           |       |  insert_move_when_act    |
+///       +---------------------------+-------+--------------------------+
+///       |                           +-----> +--------------------------+
+///       |                                   | tail: [25, 30), r1       |
+///       +-----------------------------------+  split_parent -> parent  |
+///                                           |  insert_move_when_act    |
+///                                           +--------------------------+
 pub const Interval = struct {
     instruction_id: ir.InstructionId,
     ranges: std.ArrayList(Range),
@@ -35,6 +65,15 @@ pub const Interval = struct {
     /// linear scan can snapshot the live set at its position (the call's save set).
     /// See `linearScan`. `instruction_id` doubles as its position.
     is_call: bool = false,
+    /// Null on the original (parent) interval; points to the parent on split children.
+    split_parent: ?*Interval = null,
+    /// On a split parent, all intervals in the family sorted by `start()`: `[parent, c1, ...]`.
+    split_children: std.ArrayList(*Interval) = .empty,
+    /// Canonical spill slot shared across every spilled piece of a split family (stored on parent).
+    canonical_spill_slot: ?u64 = null,
+    /// True on a split child created by a mid-block split across a live range, telling
+    /// lowering to emit a move from the previous child at `child.start()`.
+    insert_move_when_activated: bool = false,
 
     pub const Range = struct {
         from: u64,
@@ -77,12 +116,124 @@ pub const Interval = struct {
         return self.ranges.items[self.ranges.items.len - 1].to <= position;
     }
 
+    pub fn end(self: *const Interval) u64 {
+        std.debug.assert(self.ranges.items.len > 0);
+        return self.ranges.items[self.ranges.items.len - 1].to;
+    }
+
+    pub fn nextRangeAtOrAfter(self: *const Interval, position: u64) ?u64 {
+        for (self.ranges.items) |r| {
+            if (r.from >= position) return r.from;
+        }
+        return null;
+    }
+
+    pub const UseMode = enum { use, def };
+
+    pub fn splitParent(self: *Interval) *Interval {
+        return self.split_parent orelse self;
+    }
+
+    pub fn isSplitChild(self: *const Interval) bool {
+        return self.split_parent != null;
+    }
+
     pub fn covers(self: *const Interval, position: u64) bool {
         for (self.ranges.items) |r| {
             if (position < r.from) return false;
             if (position < r.to) return true;
         }
         return false;
+    }
+
+    pub fn coversMode(self: *const Interval, op_id: u64, mode: UseMode) bool {
+        for (self.ranges.items) |r| {
+            if (op_id < r.from) return false;
+            switch (mode) {
+                .def => if (op_id < r.to) return true,
+                .use => if (op_id <= r.to) return true,
+            }
+        }
+        return false;
+    }
+
+    pub fn hasHoleBefore(self: *const Interval, position: u64) bool {
+        if (position == 0) return true;
+        return !self.covers(position - 1);
+    }
+
+    pub fn childAt(self: *Interval, op_id: u64, mode: UseMode) *Interval {
+        const parent = self.splitParent();
+        if (parent.split_children.items.len == 0) {
+            std.debug.assert(parent.coversMode(op_id, mode));
+            return parent;
+        }
+        for (parent.split_children.items) |child| {
+            if (child.covers(op_id)) return child;
+        }
+        if (mode == .use) {
+            for (parent.split_children.items) |child| {
+                if (child.coversMode(op_id, .use)) return child;
+            }
+        }
+        unreachable;
+    }
+
+    /// Split `self` at `split_pos` (`start() < split_pos < end()`), truncating `self`
+    /// to `< split_pos` and returning a newly allocated child for `>= split_pos`.
+    /// Keeps `splitParent().split_children` sorted by `start()`.
+    pub fn split(self: *Interval, mem: std.mem.Allocator, split_pos: u64) !*Interval {
+        std.debug.assert(split_pos > self.start() and split_pos < self.end());
+
+        const child = try mem.create(Interval);
+        errdefer {
+            child.deinit(mem);
+            mem.destroy(child);
+        }
+        child.* = Interval.empty(self.instruction_id);
+
+        const parent = self.splitParent();
+        child.split_parent = parent;
+        child.hint = self.assigned orelse self.hint;
+
+        var idx: usize = 0;
+        while (idx < self.ranges.items.len and self.ranges.items[idx].to <= split_pos) : (idx += 1) {}
+        std.debug.assert(idx < self.ranges.items.len);
+
+        const splits_range = self.ranges.items[idx].from < split_pos;
+        if (splits_range) {
+            try child.ranges.append(mem, .{ .from = split_pos, .to = self.ranges.items[idx].to });
+            try child.ranges.appendSlice(mem, self.ranges.items[idx + 1 ..]);
+        } else {
+            try child.ranges.appendSlice(mem, self.ranges.items[idx..]);
+        }
+
+        const child_start = child.ranges.items[0].from;
+        var u_idx: usize = 0;
+        while (u_idx < self.uses.items.len and self.uses.items[u_idx].pos < child_start) : (u_idx += 1) {}
+        try child.uses.appendSlice(mem, self.uses.items[u_idx..]);
+
+        if (parent.split_children.items.len == 0) {
+            std.debug.assert(self == parent);
+            try parent.split_children.ensureTotalCapacity(mem, 4);
+            parent.split_children.appendAssumeCapacity(parent);
+            parent.split_children.appendAssumeCapacity(child);
+        } else {
+            const self_pos = std.mem.indexOfScalar(*Interval, parent.split_children.items, self).?;
+            try parent.split_children.insert(mem, self_pos + 1, child);
+        }
+
+        if (splits_range) {
+            self.ranges.items[idx].to = split_pos;
+            self.ranges.shrinkRetainingCapacity(idx + 1);
+        } else {
+            self.ranges.shrinkRetainingCapacity(idx);
+        }
+        self.uses.shrinkRetainingCapacity(u_idx);
+        std.debug.assert(self.ranges.items.len > 0 and child.ranges.items.len > 0);
+        // True when the value is live across `split_pos` (not splitting inside a hole).
+        child.insert_move_when_activated = self.end() == split_pos and child.start() == split_pos;
+        return child;
     }
 
     // First position where both intervals are live, or null if they never overlap
@@ -112,6 +263,24 @@ pub const Interval = struct {
             if (u.pos >= position) return u.pos;
         }
         return std.math.maxInt(u64);
+    }
+
+    pub fn prevUseBefore(self: *const Interval, position: u64) ?u64 {
+        var prev: ?u64 = null;
+        for (self.uses.items) |u| {
+            if (u.pos >= position) break;
+            prev = u.pos;
+        }
+        return prev;
+    }
+
+    pub fn prevUseAtOrBefore(self: *const Interval, position: u64) ?u64 {
+        var prev: ?u64 = null;
+        for (self.uses.items) |u| {
+            if (u.pos > position) break;
+            prev = u.pos;
+        }
+        return prev;
     }
 
     /// Paper Figure 5: "first usage of current". Null when the interval is never
@@ -151,6 +320,7 @@ pub const Interval = struct {
     pub fn deinit(self: *Interval, mem: std.mem.Allocator) void {
         self.ranges.deinit(mem);
         self.uses.deinit(mem);
+        self.split_children.deinit(mem);
     }
 
     pub fn empty(instruction_id: ir.InstructionId) Interval {

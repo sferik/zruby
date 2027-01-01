@@ -299,6 +299,8 @@ pub const RThread = struct {
     }
 
     pub fn callerLocationsPrimitive(rt: *Runtime, skip: Value, skip_internal: Value) Error!Value {
+        // Callers add to the level they were given, which can overflow to a Bignum.
+        if (!skip.isFixnum()) return Value.qnil;
         var arena = std.heap.ArenaAllocator.init(rt.mem);
         defer arena.deinit();
         const infos = try interp.resolveBacktrace(arena.allocator(), rt.scheduler.current.ec(), &rt.shared.symbols);
@@ -310,11 +312,11 @@ pub const RThread = struct {
         if (skip_internal.isTruthy()) {
             var remaining = first;
             for (infos) |info| {
-                if (!isUserFrame(rt, info)) continue;
                 if (remaining > 0) {
                     remaining -= 1;
                     continue;
                 }
+                if (!isUserFrame(rt, info)) continue;
                 const ary = scope.hold(RArray, try RArray.init(rt, 4, rt.cArray));
                 const path = try rt.newString(rt.id2name(info.path.?));
                 ary.ptr().pushPresized(rt.heap, path);

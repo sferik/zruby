@@ -170,9 +170,21 @@ pub const ExecutionContext = struct {
     /// The exception in flight, or nil.
     errinfo: Value = .qnil,
     skip_backtrace_frame: bool = false,
+    /// The last call that found no method, for the default `method_missing` to describe.
+    miss: Miss = .{},
     trace: trace.State = .{},
 
     pub const CatchTag = struct { tag: Value, fp: usize };
+
+    pub const Miss = struct {
+        kind: enum { undefined, private, protected, name, super } = .undefined,
+        /// Whether the call could have reached a private method.
+        self_call: bool = false,
+
+        fn ofCall(info: CallInfo) Miss {
+            return .{ .kind = if (info.flags.vcall) .name else .undefined, .self_call = info.flags.self_call };
+        }
+    };
 
     pub const handle_cap: u32 = 256;
     /// `pc` until a loop that publishes it runs: a loop that doesn't leaves the last
@@ -901,8 +913,8 @@ pub const VM = struct {
         self.ec.fp = fp;
         self.ec.regs[lir.ret] = result;
         const words = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).insns();
-        if (!fc.flags.caller_has_dropargs and fc.callee_overflow > 0) {
-            sp -= @as(usize, fc.callee_overflow) + 1;
+        if (fc.flags.callee_overflow and !fc.flags.caller_has_dropargs) {
+            sp = belowOverflow(self.ec.stack, sp);
         }
         returnSavedWord(self.ec.stack, &sp, &self.ec.regs, words[fc.pc - 1], savedBefore(words, fc.pc));
         self.ec.sp = sp;
@@ -923,15 +935,25 @@ pub const VM = struct {
     /// A fatal error's carrier has a backtrace of its own, so this fills in the
     /// exception it carries, as one raised from a native method has none yet.
     fn captureBacktrace(self: *VM, fp0: usize, pc0: usize, extra_v: Value) !void {
+        return self.captureBacktraceWithCallee(fp0, pc0, extra_v, .qnil);
+    }
+
+    /// `captureBacktrace`, topped by a frame for `callee_v`, an ISeq method whose
+    /// arguments failed to bind before its frame was pushed. Ruby reports such an
+    /// ArgumentError from the method's `def` line.
+    fn captureBacktraceWithCallee(self: *VM, fp0: usize, pc0: usize, extra_v: Value, callee_v: Value) !void {
         const skip = self.ec.skip_backtrace_frame;
         self.ec.skip_backtrace_frame = false;
         const target = self.rt.unwrapFatal(self.ec.errinfo);
         if (!self.rt.isExceptionInstance(target)) return;
         if (!target.cast(RException).backtrace.isNil()) return;
+        // Ruby leaves a frozen exception without a backtrace.
+        if (target.isFrozen()) return;
 
         const scope = self.rt.newScope();
         defer scope.release();
         const extra = scope.holdRef(extra_v);
+        const callee = scope.holdRef(callee_v);
 
         var start_fp = fp0;
         var start_pc = pc0;
@@ -945,7 +967,7 @@ pub const VM = struct {
         }
 
         // Count frames
-        var count: usize = if (extra.get().isHeapObject()) 1 else 0;
+        var count: usize = @as(usize, @intFromBool(extra.get().isHeapObject())) + @intFromBool(callee.get().isHeapObject());
         var f = start_fp;
         while (true) {
             count += 1;
@@ -964,6 +986,15 @@ pub const VM = struct {
 
         // Then fill in the backtrace
         var i: usize = 0;
+        if (callee.get().isHeapObject()) {
+            const code = callee.get();
+            const iseq = method_mod.codeIseq(code);
+            self.rt.heap.writeRef(buf, &slots[0], iseq);
+            self.rt.heap.writeRef(buf, &slots[1], Value.fromInt(0));
+            self.rt.heap.writeRef(buf, &slots[2], Value.fromInt(0));
+            self.rt.heap.writeRef(buf, &slots[3], method_mod.codeBacktraceOwner(code));
+            i += RException.frame_stride;
+        }
         if (extra.get().isHeapObject()) {
             const code = self.ec.stack[start_fp + frame_method];
             const iseq = method_mod.codeIseq(code);
@@ -971,10 +1002,10 @@ pub const VM = struct {
                 iseq.cast(RISeq).nodeAt(start_pc) orelse 0
             else
                 0;
-            self.rt.heap.writeRef(buf, &slots[0], iseq);
-            self.rt.heap.writeRef(buf, &slots[1], Value.fromInt(@intCast(start_pc)));
-            self.rt.heap.writeRef(buf, &slots[2], Value.fromInt(@intCast(node_id)));
-            self.rt.heap.writeRef(buf, &slots[3], extra.get());
+            self.rt.heap.writeRef(buf, &slots[i], iseq);
+            self.rt.heap.writeRef(buf, &slots[i + 1], Value.fromInt(@intCast(start_pc)));
+            self.rt.heap.writeRef(buf, &slots[i + 2], Value.fromInt(@intCast(node_id)));
+            self.rt.heap.writeRef(buf, &slots[i + 3], extra.get());
             i += RException.frame_stride;
         }
         f = start_fp;
@@ -1418,9 +1449,10 @@ pub const VM = struct {
             return ar.has_rest and !ar.forwards and overflowFor(self.given) > 0;
         }
 
-        /// Words `leave` pops under the frame when the call site has no `dropargs`.
-        inline fn calleeOverflow(self: CallConv) u8 {
-            return if (self.sp > self.base_sp) @intCast(@min(self.sp - self.base_sp - 1, 255)) else 0;
+        /// Whether there are argument slots and their count under the frame, for `leave`
+        /// to pop when the call site has no `dropargs`.
+        inline fn hasOverflow(self: CallConv) bool {
+            return self.sp > self.base_sp;
         }
 
         /// Read 0-indexed argument `i` (`0` is `arg(1)`).
@@ -2813,6 +2845,7 @@ pub const VM = struct {
     ) RtError!ResolvedCall {
         if (use_mc) {
             if (iseq.methodPolyAt(x.ci).lookupWithMissing(mc_recv_class)) |hit| {
+                if (hit.missing) self.ec.miss = .ofCall(info);
                 return .{ .target = hit.target, .missing = if (hit.missing) info.name else null };
             }
         }
@@ -2821,8 +2854,7 @@ pub const VM = struct {
         var missing: ?SymbolId = null;
         const pre_serial: u64 = if (use_mc) mc_recv_class.cast(RClass).methodSerial() else 0;
         const found_method: ?Value = if (static_target) |m| static: {
-            if (m.isNil()) return self.rt.raiseNoMethod(regs[0], info.name);
-            break :static m;
+            break :static if (m.isNil()) null else m;
         } else if (info.flags.is_super) sup: {
             var running = self.ec.stack[fp + frame_method];
             if (running.isLayout(.block)) running = running.cast(RBlock).home;
@@ -2842,13 +2874,14 @@ pub const VM = struct {
             else
                 null;
             break :sup found orelse mm: {
+                self.ec.miss = .{ .kind = .super, .self_call = true };
                 if (id != .method_missing) {
                     if (self.rt.findMethodMissing(regs[0])) |m| {
                         missing = id;
                         break :mm m;
                     }
                 }
-                return self.rt.raiseNoSuperMethod(regs[0], id);
+                return self.rt.raiseMissing(regs[0], id, .qnil);
             };
         } else if (self.rt.relaxed and isBinOp(x.op)) relaxed: {
             // Only builtins compile to these when relaxed, and they ignore monkey patches.
@@ -2860,8 +2893,9 @@ pub const VM = struct {
         } else self.rt.findMethodWithCref(regs[0], info.name, frame_cref);
         var mv = found_method orelse mm: {
             missing = info.name;
+            self.ec.miss = .ofCall(info);
             break :mm self.rt.findMethodMissing(regs[0]) orelse
-                return if (info.flags.vcall) self.rt.raiseUndefinedName(regs[0], info.name) else self.rt.raiseNoMethod(regs[0], info.name);
+                return self.rt.raiseMissing(regs[0], info.name, .qnil);
         };
 
         // Check visibility before resolving zsuper or checking arity.
@@ -2872,12 +2906,9 @@ pub const VM = struct {
                 .private => {},
                 .protected => if (self.ec.stack[fp + frame_self] != Value.absent and self.rt.isKindOf(self.ec.stack[fp + frame_self], found.owner)) break :hidden,
             }
-            if (self.rt.findMethodMissing(regs[0])) |m| {
-                missing = info.name;
-                mv = m;
-                break :hidden;
-            }
-            return self.rt.raiseHiddenMethod(regs[0], info.name, found.visibility);
+            self.ec.miss = .{ .kind = if (found.visibility == .private) .private else .protected };
+            missing = info.name;
+            mv = self.rt.findMethodMissing(regs[0]) orelse return self.rt.raiseMissing(regs[0], info.name, .qnil);
         }
 
         const cacheable_vis = use_mc and missing == null and (info.flags.self_call or mv.cast(RMethod).visibility == .public);
@@ -3056,9 +3087,10 @@ pub const VM = struct {
                 if (def.kind == .missing) {
                     const missing_id = target.cast(RMethod).name;
                     missing = missing_id;
+                    self.ec.miss = .{};
                     target = self.rt.findMethodMissing(regs[0]) orelse {
                         self.ec.sp = cc.sp;
-                        return self.rt.raiseNoMethod(regs[0], missing_id);
+                        return self.rt.raiseMissing(regs[0], missing_id, .qnil);
                     };
                     def = target.cast(RMethod).body();
                 }
@@ -3096,20 +3128,20 @@ pub const VM = struct {
             cc.shiftForSend();
             const entry = self.rt.findMethodWithCref(regs[0], target_id, frame_cref) orelse mm: {
                 missing = target_id;
+                self.ec.miss = .{ .self_call = !public_only };
                 break :mm self.rt.findMethodMissing(regs[0]) orelse {
                     self.ec.sp = cc.sp;
-                    return self.rt.raiseNoMethod(regs[0], target_id);
+                    return self.rt.raiseMissing(regs[0], target_id, .qnil);
                 };
             };
             var resolved = entry;
-            if (missing == null and public_only and entry.cast(RMethod).visibility != .public) hidden: {
-                if (self.rt.findMethodMissing(regs[0])) |m| {
-                    missing = target_id;
-                    resolved = m;
-                    break :hidden;
-                }
-                self.ec.sp = cc.sp;
-                return self.rt.raiseHiddenMethod(regs[0], target_id, entry.cast(RMethod).visibility);
+            if (missing == null and public_only and entry.cast(RMethod).visibility != .public) {
+                missing = target_id;
+                self.ec.miss = .{ .kind = if (entry.cast(RMethod).visibility == .private) .private else .protected };
+                resolved = self.rt.findMethodMissing(regs[0]) orelse {
+                    self.ec.sp = cc.sp;
+                    return self.rt.raiseMissing(regs[0], target_id, .qnil);
+                };
             }
             target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), resolved) orelse {
                 self.ec.sp = cc.sp;
@@ -3120,6 +3152,15 @@ pub const VM = struct {
 
         if (missing) |name| {
             self.ec.sp = cc.sp;
+            // It would take any number of arguments, and `unshiftMethodMissing` doesn't.
+            if (Runtime.isDefaultMethodMissing(def)) {
+                const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
+                try cc.bindForCallee(fp, info, iseq.callInfoSlice()[x.ci], &target, &def);
+                self.ec.sp = cc.sp;
+                const args = try RArray.init(self.rt, cc.given, self.rt.cArray);
+                for (0..cc.given) |i| args.cast(RArray).pushPresized(self.rt.heap, cc.get(i));
+                return self.rt.raiseMissing(regs[0], name, args);
+            }
             const scope = self.rt.newScope();
             defer scope.release();
             const held_target = scope.holdRef(target);
@@ -3135,10 +3176,24 @@ pub const VM = struct {
         };
 
         const iseq_cur = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
-        cc.bindForCallee(fp, info, iseq_cur.callInfoSlice()[x.ci], &target, &def) catch |err| {
-            self.ec.sp = cc.sp;
-            return err;
-        };
+        {
+            // Not every path in the binding holds the target, and the error it
+            // raises allocates, so the backtrace below reads the target from here.
+            const scope = self.rt.newScope();
+            defer scope.release();
+            const held_target = scope.holdRef(target);
+            cc.bindForCallee(fp, info, iseq_cur.callInfoSlice()[x.ci], &target, &def) catch |err| {
+                self.ec.sp = cc.sp;
+                const callee = held_target.get();
+                const kind = callee.cast(RMethod).body().kind;
+                if (err == error.RubyException and (kind == .iseq or kind == .bmethod)) {
+                    // A builtin has no line of its own to show, so its frame gets the caller's.
+                    const trusted = method_mod.codeIseq(callee).cast(RISeq).trusted;
+                    self.captureBacktraceWithCallee(fp, pc, if (trusted) callee else .qnil, if (trusted) .qnil else callee) catch {};
+                }
+                return err;
+            };
+        }
         sp = cc.sp;
         const given = cc.given;
         const rest_prebuilt = cc.rest_prebuilt;
@@ -3292,8 +3347,8 @@ pub const VM = struct {
                     .flags = .{
                         .rest_prebuilt = bound.rest_prebuilt,
                         .caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat,
+                        .callee_overflow = bound.hasOverflow(),
                     },
-                    .callee_overflow = bound.calleeOverflow(),
                 };
                 const st = try self.enterFrameState(fc, blk, passed_blk, fp, sp);
                 regs[lir.arg(0)] = b.self;
@@ -3303,7 +3358,6 @@ pub const VM = struct {
                 const is_bm = def.kind == .bmethod;
                 const caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat;
                 const callee_argc = def.arity().argc();
-                const callee_overflow = if (callee_argc > lir.max_args and cc.sp > cc.base_sp) callee_argc - lir.max_args else 0;
                 const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                 const fc: FrameCall = .{
                     .pc = @intCast(pc + 1),
@@ -3313,8 +3367,8 @@ pub const VM = struct {
                         .caller_has_dropargs = caller_has_dropargs,
                         .bmethod = is_bm,
                         .kw_consumed = cc.kw_consumed,
+                        .callee_overflow = callee_argc > lir.max_args and cc.hasOverflow(),
                     },
-                    .callee_overflow = @intCast(@min(callee_overflow, 255)),
                 };
                 return self.enterFrameState(fc, target, passed_blk, fp, sp);
             },
@@ -3514,36 +3568,35 @@ pub const VM = struct {
 
     noinline fn invokeBlockSlow(self: *VM, x: InvokeBlock, bar: Arity, lambda: bool, fp: usize, sp_in: usize, pc: usize) RtError!FrameState {
         const regs = &self.ec.regs;
-        var sp = sp_in;
-        var given: usize = x.argc - 1;
+        var cc: CallConv = .{ .vm = self, .base_sp = sp_in, .sp = sp_in, .given = x.argc - 1 };
 
         if (x.splat == 1) {
-            const lead = given - 1;
-            const items = regs[lir.arg(@intCast(given))].cast(RArray).slice();
-            if (lead + items.len + 1 > lir.max_args) {
-                return self.rt.raisef(self.rt.eNotImplementedError, "a `yield` splat wider than {d} arguments is not supported yet", .{lir.max_args - 1});
-            }
-            var staged: [lir.max_args]Value = undefined;
-            for (items, 0..) |item, i| staged[i] = item;
-            for (staged[0..items.len], 0..) |item, i| regs[lir.arg(@intCast(lead + i + 1))] = item;
-            given = lead + items.len;
+            const lead = cc.given - 1;
+            const items = regs[lir.arg(@intCast(cc.given))].cast(RArray).slice();
+            const total = lead + items.len;
+            if (total + 1 > FrameCall.max_argc or sp_in + CallConv.overflowFor(total) + 1 > self.ec.stack.len) return self.overflow();
+            // What doesn't fit in registers goes on the stack. The site has no
+            // `dropargs`, so `leave` pops it.
+            try cc.setCalleeSlots(total);
+            for (items, lead..) |item, i| cc.set(i, item);
+            cc.given = @intCast(total);
         }
 
         const kw_callee = hasKeywordTail(bar) or bar.keywords() > 0;
         var yield_kwsplat = x.kwsplat == 1;
-        if (yield_kwsplat and given > 0) {
-            const last_val = regs[lir.arg(@intCast(given))];
+        if (yield_kwsplat and cc.given > 0) {
+            const last_val = cc.get(cc.given - 1);
             if (!last_val.isHash()) {
                 return self.rt.raiseWith(self.rt.eNotImplementedError, "`**` on a non-Hash is not supported yet");
             }
             if (!kw_callee and last_val.cast(RHash).size() == 0) {
-                given -= 1;
+                cc.dropTrailingArg();
                 yield_kwsplat = false;
             }
         }
 
         if (x.pair == 1 and (lambda or bar.packs or !bar.takesPairApart())) {
-            std.debug.assert(given == 2);
+            std.debug.assert(cc.given == 2);
             const scope = self.rt.newScope();
             defer scope.release();
             const key = scope.holdRef(regs[lir.arg(1)]);
@@ -3552,19 +3605,18 @@ pub const VM = struct {
             assoc.ptr().pushPresized(self.rt.heap, key.get());
             assoc.ptr().pushPresized(self.rt.heap, value.get());
             regs[lir.arg(1)] = assoc.get();
-            given = 1;
+            cc.given = 1;
         }
 
-        self.ec.sp = sp;
-        const bound = try self.bindBlockArgs(sp, sp, regs[lir.blk_transfer], lambda, given, yield_kwsplat);
-        sp = bound.sp;
+        self.ec.sp = cc.sp;
+        const bound = try self.bindBlockArgs(cc.base_sp, cc.sp, regs[lir.blk_transfer], lambda, cc.given, yield_kwsplat);
+        const sp = bound.sp;
 
         const blk = regs[lir.blk_transfer];
         const fc: FrameCall = .{
             .pc = @intCast(pc + 1),
             .argc = bound.given + 1,
-            .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
-            .callee_overflow = bound.calleeOverflow(),
+            .flags = .{ .rest_prebuilt = bound.rest_prebuilt, .callee_overflow = bound.hasOverflow() },
         };
         return self.enterFrameState(fc, blk, .qnil, fp, sp);
     }
@@ -4977,6 +5029,7 @@ pub const VM = struct {
                     target = hit.target;
                     if (hit.missing) {
                         missing_id = info.name;
+                        ec.miss = .ofCall(info);
                     } else {
                         def = target.cast(RMethod).body();
                     }
@@ -5373,9 +5426,9 @@ pub const VM = struct {
                 ec.fp = fp;
                 regs[lir.ret] = result;
                 v.reload(stack[fp + frame_method]);
-                if (fc.callee_overflow > 0 and !fc.flags.caller_has_dropargs) {
+                if (fc.flags.callee_overflow and !fc.flags.caller_has_dropargs) {
                     @branchHint(.cold);
-                    sp -= @as(usize, fc.callee_overflow) + 1;
+                    sp = belowOverflow(stack, sp);
                 }
                 const caller_words = v.words();
                 const call_word = caller_words[pc - 1];
@@ -5808,7 +5861,6 @@ pub const VM = struct {
             .pc = caller_pc,
             .argc = @intCast(given + 1),
             .flags = .{ .caller_has_dropargs = false, .bmethod = bm, .reentry = caller_pc != 0 },
-            .callee_overflow = @intCast(@min(callee_overflow, 255)),
         }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
@@ -5854,7 +5906,6 @@ pub const VM = struct {
                 .pc = caller_pc,
                 .argc = @intCast(given + 1),
                 .flags = .{ .rest_prebuilt = true, .caller_has_dropargs = false, .bmethod = bm, .reentry = caller_pc != 0 },
-                .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         }
 
@@ -5958,10 +6009,16 @@ inline fn savedBefore(words: anytype, pc: usize) u16 {
     };
 }
 
+/// The stack top without the argument slots under a frame at `sp`, whose count is the
+/// word on top of them.
+inline fn belowOverflow(stack: anytype, sp: usize) usize {
+    return sp - @as(usize, @intCast(stack[sp - 1].toInt())) - 1;
+}
+
 /// The `ret_pc` header word: the call that pushed the frame, not just where to resume.
 /// The one place a callee can always find it — a non-spilling call leaves no word below
 /// `fp`, and `leave` restores `sp` to `fp`, so none can be grown for it.
-const FrameCall = bitpack struct(u64) {
+const FrameCall = bitpack struct(u56) {
     /// Where the caller resumes, plus one: `0` means no bytecode caller (a frame
     /// entered from a native, or the top of an `eval`), the test every frame walk
     /// stops on. A native's own frame records it too, for a walk that starts at the
@@ -5972,7 +6029,6 @@ const FrameCall = bitpack struct(u64) {
     /// all diverge from the site's static `argc`. Zero when the frame has no params.
     argc: u16 = 0,
     flags: Flags = .{},
-    callee_overflow: u8 = 0,
 
     const Flags = bitpack struct(u8) {
         /// The `*rest` Array was built at the call boundary and left in
@@ -5990,7 +6046,10 @@ const FrameCall = bitpack struct(u64) {
         reentry: bool = false,
         /// A C method's last argument is a Hash that was passed as keywords.
         keywords_as_hash: bool = false,
-        _pad: u2 = 0,
+        /// The call put argument slots under the frame for the callee, with their count
+        /// on top. `leave` pops them when the call site has no `dropargs` to do it.
+        callee_overflow: bool = false,
+        _pad: u1 = 0,
     };
 
     /// Where the caller resumes, plus one, or `0` at an entry boundary.
@@ -6004,11 +6063,11 @@ const FrameCall = bitpack struct(u64) {
 
     /// A fixnum, so the conservative stack scan reads an integer, not a pointer.
     inline fn toValue(self: FrameCall) Value {
-        return Value.fromInt(@intCast(@as(u64, @bitCast(self))));
+        return Value.fromInt(@intCast(@as(u56, @bitCast(self))));
     }
 
     inline fn fromValue(v: Value) FrameCall {
-        return @bitCast(@as(u64, @intCast(v.toInt())));
+        return @bitCast(@as(u56, @intCast(v.toInt())));
     }
 };
 

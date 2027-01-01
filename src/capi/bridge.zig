@@ -95,6 +95,20 @@ pub export fn zruby_current_jmp_slot() callconv(.c) ?*?*anyopaque {
     return &rt.ec().c_jmp_buf;
 }
 
+/// The handle stack's depth where a jump point is set. A raise that longjmps back
+/// to it skips the `defer scope.release()` of every Zig frame in between, so the
+/// landing cuts the stack back to here with `zruby_handle_reset`.
+pub export fn zruby_handle_mark() callconv(.c) u32 {
+    const rt = active_rt orelse return 0;
+    return rt.ec().handleStack().len;
+}
+
+pub export fn zruby_handle_reset(mark: u32) callconv(.c) void {
+    const rt = active_rt orelse return;
+    const stack = rt.ec().handleStack();
+    if (stack.len > mark) stack.len = mark;
+}
+
 extern fn zruby_call_c_func(
     func_ptr: *const anyopaque,
     arity: c_int,
@@ -1293,6 +1307,23 @@ fn callSuperCArgs(rt: *Runtime, entry: Value, id: SymbolId, recv: Value, c_args:
     return rt.dispatchEntryWithBlock(entry, id, recv, try stageCArgs(rt, c_args), blk);
 }
 
+/// What `super` does when there is no method above the running one.
+fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize, kw_splat: c_int) Error!Value {
+    if (passesKeywords(rt, c_args, kw_splat)) {
+        if (rt.findMethodMissing(rt.vm.cextSelf())) |m| if (!Runtime.isDefaultMethodMissing(m.cast(RMethod).body())) {
+            const full = try rt.mem.alloc(usize, c_args.len + 1);
+            defer rt.mem.free(full);
+            full[0] = toC(rt, rt.id2sym(id));
+            @memcpy(full[1..], c_args);
+            rt.ec().miss = .{ .kind = .super };
+            return sendWithKeywords(rt, rt.vm.cextSelf(), .method_missing, full, rt.vm.cextBlock());
+        };
+    }
+    const sp = rt.ec().sp;
+    defer rt.ec().sp = sp;
+    return rt.callMissing(.{ .kind = .super }, id, rt.vm.cextSelf(), try stageCArgs(rt, c_args), rt.vm.cextBlock());
+}
+
 /// `obj.to_enum(meth, *c_args)`
 fn toEnumCArgs(rt: *Runtime, obj: Value, meth: Value, c_args: []const usize) Error!Value {
     const to_enum = try rt.intern("to_enum");
@@ -1343,7 +1374,7 @@ fn callSuperWithKeywords(rt: *Runtime, entry_arg: Value, recv_arg: Value, c_args
     const recv = scope.holdRef(recv_arg);
     const blk = scope.holdRef(blk_arg);
     const resolved = scope.holdRef(rt.resolveZSuper(rt.classOf(recv.get()), entry.get()) orelse
-        return rt.raiseNoSuperMethod(recv.get(), entry.get().cast(RMethod).name));
+        return superMissing(rt, entry.get().cast(RMethod).name, c_args, 1));
     const owner = resolved.get().cast(RMethod).owner;
     const method = scope.holdRef(try RMethodObj.init(rt, rt.cMethod, recv.get(), rt.realClassOf(recv.get()), owner, resolved.get()));
     const positional = scope.holdRef(try positionalCArgs(rt, c_args));
@@ -1385,8 +1416,8 @@ pub export fn rb_call_super_kw(argc: c_int, argv: ?[*]const usize, kw_splat: c_i
     }
     const recv = rt.vm.cextSelf();
     const name = cur_method.cast(RMethod).name;
-    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse raiseErr(rt, rt.raiseNoSuperMethod(recv, name));
-    const found = rt.findInstanceMethod(start, name) orelse raiseErr(rt, rt.raiseNoSuperMethod(recv, name));
+    const start = rt.superStartInChain(rt.classOf(recv), cur_method) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv), kw_splat)));
+    const found = rt.findInstanceMethod(start, name) orelse return toC(rt, unwrap(rt, superMissing(rt, name, cArgs(argc, argv), kw_splat)));
     const super_entry = unwrap(rt, rt.superCallee(rt.classOf(recv), start, found));
 
     // `superCallee` may allocate, so self and the block are read from the frame after it.
