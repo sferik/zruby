@@ -84,6 +84,22 @@ class TestIOPopenFork < ZRuby::TestCase
     end
   end
 
+  def test_the_child_does_not_hold_back_what_it_prints
+    sync = $stdout.sync
+    $stdout.sync = false
+    synced = IO.popen("-", "r+") do |io|
+      if io
+        io.gets
+      else
+        puts $stdout.sync
+        $stdin.gets
+      end
+    end
+    assert_equal "true\n", synced
+  ensure
+    $stdout.sync = sync
+  end
+
   def test_the_one_way_modes
     assert_equal "out", IO.popen("-", "r") { |io| io ? io.read : print("out") }
     reader, writer = IO.pipe
