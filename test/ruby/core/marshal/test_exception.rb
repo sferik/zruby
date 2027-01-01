@@ -50,6 +50,12 @@ class TestMarshalException < ZRuby::TestCase
     assert_nil Marshal.load(Marshal.dump(caused("x", nil))).cause
   end
 
+  def test_cause_that_is_not_an_exception
+    data = "\x04\bo:\x11RuntimeError\b:\tmesg0:\abt0:\ncausei\x06".b
+    error = assert_raise(TypeError) { Marshal.load(data) }
+    assert_equal "exception object expected", error.message
+  end
+
   def test_circular_cause
     data = "\x04\bo:\x11RuntimeError\b:\tmesg0:\abt0:\ncause".b
     error = assert_raise(ArgumentError) { Marshal.load(data + "@\x00") }

@@ -346,7 +346,9 @@ class Random
   # @frozen
   #: () -> Array[Integer]
   def marshal_dump
-    [Primitive.rb_random_state(self), Primitive.rb_random_left(self), Primitive.rb_random_seed(self)]
+    # First, because it seeds a generator that hasn't been.
+    seed = Primitive.rb_random_seed(self)
+    [Primitive.rb_random_state(self), Primitive.rb_random_left(self), seed]
   end
 
   # @frozen

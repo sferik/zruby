@@ -33,6 +33,13 @@ class TestMarshalRandom < ZRuby::TestCase
     assert_equal [2518, 320321], [dump.bytesize, dump.sum(64)]
   end
 
+  def test_dump_seeds_a_generator_that_has_not_been
+    random = Random.allocate
+    copy = round_trip(random)
+    assert_equal random.seed, copy.seed
+    assert_equal random.rand, copy.rand
+  end
+
   def test_missing_position_and_seed
     random = Random.allocate
     random.__send__(:marshal_load, [5])
