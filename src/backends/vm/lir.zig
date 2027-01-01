@@ -1031,6 +1031,48 @@ pub const VLirFunction = struct {
         return .{ .blocks = blocks, .is_handler = is_handler };
     }
 
+    /// Sorted block bounds and loop depths for `regalloc.linearScan`.
+    pub fn blockBounds(self: *const VLirFunction, mem: std.mem.Allocator) ![]regalloc.BlockBounds {
+        const n = self.blocks.len;
+        const bounds = try mem.alloc(regalloc.BlockBounds, n);
+        errdefer mem.free(bounds);
+        for (self.blocks, bounds) |b, *out| {
+            out.* = .{ .from = b.from, .to = b.to, .loop_depth = 0 };
+        }
+
+        // For each loop header `h` with a back-edge `p -> h` (`p >= h`), walk
+        // predecessors back to `h` to increment `loop_depth` across the loop body.
+        var visited = try BitMap.initEmpty(mem, n);
+        defer visited.deinit(mem);
+        var work: std.ArrayList(u32) = .empty;
+        defer work.deinit(mem);
+
+        for (self.blocks) |*header| {
+            const h = header.id;
+            work.clearRetainingCapacity();
+            for (header.preds.items) |p| {
+                if (p >= h) try work.append(mem, p);
+            }
+            if (work.items.len == 0) continue;
+
+            visited.unsetAll();
+            visited.set(h);
+            var w_idx: usize = 0;
+            while (w_idx < work.items.len) : (w_idx += 1) {
+                const cur = work.items[w_idx];
+                if (visited.isSet(cur)) continue;
+                visited.set(cur);
+                for (self.blocks[cur].preds.items) |pred| {
+                    if (pred >= h and !visited.isSet(pred)) try work.append(mem, pred);
+                }
+            }
+            var it = visited.iterator(.{});
+            while (it.next()) |b_id| bounds[b_id].loop_depth += 1;
+        }
+
+        return bounds;
+    }
+
     pub fn buildIntervals(
         self: *const VLirFunction,
         mem: std.mem.Allocator,
@@ -1080,6 +1122,9 @@ pub const VLirFunction = struct {
         var live = try BitMap.initEmpty(mem, self.vreg_count);
         defer live.deinit(mem);
 
+        var eff_positions: std.ArrayList(u64) = .empty;
+        defer eff_positions.deinit(mem);
+
         var block_idx = self.blocks.len;
         while (block_idx > 0) {
             block_idx -= 1;
@@ -1091,39 +1136,87 @@ pub const VLirFunction = struct {
             var lit = live.iterator(.{});
             while (lit.next()) |v| try intervals[v].addRange(mem, b.from, b.to);
 
+            // Compute effective positions so atomic bundles (entry param moves and
+            // call arg-staging bundles) share one anchor and never get split mid-bundle.
+            eff_positions.clearRetainingCapacity();
+            try eff_positions.resize(mem, b.insns.items.len);
+            for (0..b.insns.items.len) |k| eff_positions.items[k] = b.from + 2 + @as(u64, k) * 2;
+            var scan_idx: usize = 0;
+            if (b.entry) {
+                while (scan_idx < b.insns.items.len) : (scan_idx += 1) {
+                    switch (b.insns.items[scan_idx]) {
+                        .mov => |m| if (m.dst == .vreg and m.src == .preg) {
+                            eff_positions.items[scan_idx] = b.from + 2;
+                        } else break,
+                        .ldrarg => |x| if (x.dst == .vreg) {
+                            eff_positions.items[scan_idx] = b.from + 2;
+                        } else break,
+                        else => break,
+                    }
+                }
+            }
+            while (scan_idx < b.insns.items.len) {
+                const start_bundle = switch (b.insns.items[scan_idx]) {
+                    .pusharg, .pushcount, .call, .invokeblock, .invokebuiltin, .gather_rest => true,
+                    .mov => |m| m.dst == .preg,
+                    else => false,
+                };
+                if (!start_bundle) {
+                    scan_idx += 1;
+                    continue;
+                }
+                const bundle_start = scan_idx;
+                const bundle_pos = b.from + 2 + @as(u64, bundle_start) * 2;
+                while (scan_idx < b.insns.items.len and
+                    (b.insns.items[scan_idx] == .pusharg or b.insns.items[scan_idx] == .pushcount)) : (scan_idx += 1)
+                {}
+                while (scan_idx < b.insns.items.len and
+                    b.insns.items[scan_idx] == .mov and b.insns.items[scan_idx].mov.dst == .preg) : (scan_idx += 1)
+                {}
+                // `scan_idx` is now the call/builtin/gather_rest instruction itself.
+                for (bundle_start..scan_idx + 1) |k| eff_positions.items[k] = bundle_pos;
+                scan_idx += 1;
+            }
+
             var insn_idx = b.insns.items.len;
             while (insn_idx > 0) {
                 insn_idx -= 1;
                 const insn = b.insns.items[insn_idx];
                 const op_id = b.from + 2 + @as(u64, insn_idx) * 2;
+                const eff_pos = eff_positions.items[insn_idx];
 
                 const ops = insn.operands();
                 const clobbers = insnClobbers(insn);
                 if (clobbers != 0) {
                     const def: ?ir.InstructionId = if (ops.write) |w| (if (w == .vreg) w.vreg else null) else null;
-                    try call_sites.append(mem, .{ .pos = op_id, .clobbers = clobbers, .def = def });
+                    try call_sites.append(mem, .{ .pos = eff_pos, .clobbers = clobbers, .def = def });
                 }
                 // Add blocked regs at calls
                 var fixed_mask = fixedClobbers(insn);
                 while (fixed_mask != 0) {
                     const r: usize = @ctz(fixed_mask);
                     fixed_mask &= fixed_mask - 1;
-                    if (r < num_regs) try fixed[r].addRange(mem, op_id, op_id + 1);
+                    if (r < num_regs) try fixed[r].addRange(mem, eff_pos, op_id + 1);
                 }
                 if (ops.write) |loc| {
                     if (loc == .vreg) {
                         const iv = &intervals[loc.vreg];
-                        try iv.setFrom(mem, op_id);
+                        try iv.setFrom(mem, eff_pos);
                         live.unset(loc.vreg);
-                        try iv.addUse(mem, .{ .pos = op_id });
+                        if (iv.uses.items.len == 0 or iv.uses.items[iv.uses.items.len - 1].pos != eff_pos) {
+                            try iv.addUse(mem, .{ .pos = eff_pos });
+                        }
                     }
                 }
 
                 for (ops.reads()) |loc| {
                     if (loc == .vreg) {
-                        try intervals[loc.vreg].addRange(mem, b.from, op_id);
+                        const iv = &intervals[loc.vreg];
+                        try iv.addRange(mem, b.from, eff_pos);
                         live.set(loc.vreg);
-                        try intervals[loc.vreg].addUse(mem, .{ .pos = op_id });
+                        if (iv.uses.items.len == 0 or iv.uses.items[iv.uses.items.len - 1].pos != eff_pos) {
+                            try iv.addUse(mem, .{ .pos = eff_pos });
+                        }
                     }
                 }
             }
@@ -1148,12 +1241,19 @@ pub const VLirFunction = struct {
         self: *const VLirFunction,
         mem: std.mem.Allocator,
         func: *Function,
+        liveness: *const Liveness,
         intervals: []Interval,
         spill_slots: u64,
         save_sets: regalloc.SaveSets,
     ) !Compiled {
         for (intervals) |*iv| {
-            if (iv.assigned) |reg| std.debug.assert(reg < num_regs);
+            if (iv.split_children.items.len > 0) {
+                for (iv.split_children.items) |c| {
+                    if (c.assigned) |reg| std.debug.assert(reg < num_regs);
+                }
+            } else if (iv.assigned) |reg| {
+                std.debug.assert(reg < num_regs);
+            }
         }
 
         const arena = func.arena.allocator();
@@ -1167,7 +1267,75 @@ pub const VLirFunction = struct {
             .preserved = &.{},
         };
 
-        var out = LirAssembler.init(layout, frame, arena, save_sets);
+        var scratch = std.heap.ArenaAllocator.init(mem);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+
+        // Collect mid-block split moves from all split families, sorted by position.
+        var split_moves_list: std.ArrayList(SplitMove) = .empty;
+        for (intervals) |*iv| {
+            const children = iv.split_children.items;
+            if (children.len < 2) continue;
+            for (children[1..], 1..) |child, k| {
+                if (!child.insert_move_when_activated) continue;
+                const src = layout.homeOfPiece(children[k - 1]);
+                const dst = layout.homeOfPiece(child);
+                if (Home.order(src, dst) == .eq) continue;
+                try split_moves_list.append(sa, .{ .pos = child.start(), .src = src, .dst = dst });
+            }
+        }
+        std.mem.sort(SplitMove, split_moves_list.items, {}, struct {
+            fn less(_: void, a: SplitMove, b: SplitMove) bool {
+                return a.pos < b.pos;
+            }
+        }.less);
+
+        // Wimmer §3.3 / Graal `resolveDataFlow`: resolve home mismatches across CFG edges.
+        const block_entry_moves = try sa.alloc([]const Move, self.blocks.len);
+        @memset(block_entry_moves, &.{});
+        const block_exit_moves = try sa.alloc([]const Move, self.blocks.len);
+        @memset(block_exit_moves, &.{});
+        const EdgeStub = struct { pred: u32, succ: u32, moves: []const Move };
+        var edge_stubs: std.ArrayList(EdgeStub) = .empty;
+
+        for (self.blocks) |*pred| {
+            if (pred.catch_handler) |h| {
+                // Catch-handler live-ins are `must_spill` and stay unsplit in their slot.
+                var cit = liveness.blocks[h].live_in.iterator(.{});
+                while (cit.next()) |v| {
+                    const from_h = layout.homeOf(.{ .vreg = @intCast(v) }, pred.to - 1, .def);
+                    const to_h = layout.homeOf(.{ .vreg = @intCast(v) }, self.blocks[h].from, .def);
+                    std.debug.assert(Home.order(from_h, to_h) == .eq);
+                }
+            }
+
+            const pred_is_jump = pred.insns.items.len > 0 and
+                pred.insns.items[pred.insns.items.len - 1] == .jump;
+
+            for (pred.succs.items) |succ_id| {
+                const succ = &self.blocks[succ_id];
+                var moves: std.ArrayList(Move) = .empty;
+                var vit = liveness.blocks[succ_id].live_in.iterator(.{});
+                while (vit.next()) |v| {
+                    const from_h = layout.homeOf(.{ .vreg = @intCast(v) }, pred.to - 1, .def);
+                    const to_h = layout.homeOf(.{ .vreg = @intCast(v) }, succ.from, .def);
+                    try appendMove(sa, &moves, from_h, to_h);
+                }
+                if (moves.items.len == 0) continue;
+
+                if (pred_is_jump) {
+                    std.debug.assert(block_exit_moves[pred.id].len == 0);
+                    block_exit_moves[pred.id] = moves.items;
+                } else if (succ.preds.items.len == 1 and !succ.entry and !liveness.is_handler[succ_id]) {
+                    std.debug.assert(block_entry_moves[succ_id].len == 0);
+                    block_entry_moves[succ_id] = moves.items;
+                } else {
+                    try edge_stubs.append(sa, .{ .pred = pred.id, .succ = succ_id, .moves = moves.items });
+                }
+            }
+        }
+
+        var out = LirAssembler.init(layout, frame, arena, save_sets, split_moves_list.items);
         defer out.deinit(mem);
 
         const est_insns = self.insn_count / 2;
@@ -1175,27 +1343,51 @@ pub const VLirFunction = struct {
         try out.origins.ensureTotalCapacity(mem, est_insns);
         if (check) try out.symbols.ensureTotalCapacity(mem, est_insns);
 
-        const positions = try mem.alloc(Target, self.blocks.len);
-        defer mem.free(positions);
+        var positions: std.ArrayList(Target) = .empty;
+        defer positions.deinit(mem);
+        try positions.resize(mem, self.blocks.len);
         const ends = try mem.alloc(usize, self.blocks.len);
         defer mem.free(ends);
+        const term_pcs = try sa.alloc(?usize, self.blocks.len);
+        @memset(term_pcs, null);
 
         for (self.blocks) |*b| {
-            positions[b.id] = @intCast(out.currentPosition());
-            try out.emitBlock(mem, b, intervals);
+            positions.items[b.id] = @intCast(out.currentPosition());
+            term_pcs[b.id] = try out.emitBlock(mem, b, intervals, block_entry_moves[b.id], block_exit_moves[b.id]);
             ends[b.id] = out.currentPosition();
+            std.debug.assert(out.split_cursor == out.split_moves.len or out.split_moves[out.split_cursor].pos >= b.to);
+        }
+        std.debug.assert(out.split_cursor == out.split_moves.len);
+
+        // Emit critical-edge stubs for split moves on multi-pred conditional edges.
+        for (edge_stubs.items) |stub| {
+            const stub_id: Target = @intCast(positions.items.len);
+            try positions.append(mem, @intCast(out.currentPosition()));
+            const pred = &self.blocks[stub.pred];
+            out.cur_origin = if (pred.origins.items.len > 0) pred.origins.items[pred.origins.items.len - 1] else .none;
+            try out.emitParallel(mem, stub.moves);
+            try out.appendOp(mem, .{}, .{ .jump = .{ .target = stub.succ } });
+
+            const pc = term_pcs[stub.pred].?;
+            switch (out.insns.items[pc]) {
+                inline .brif, .brcmp, .brcmpi => |*x| {
+                    if (x.truthy == stub.succ) x.truthy = stub_id;
+                    if (x.falsy == stub.succ) x.falsy = stub_id;
+                },
+                else => unreachable,
+            }
         }
 
-        out.patchTargets(positions);
+        out.patchTargets(positions.items);
 
         var catches: std.ArrayList(CatchEntry) = .empty;
         for (self.blocks) |*b| {
             const pad_id = b.catch_handler orelse continue;
-            const start = positions[b.id];
+            const start = positions.items[b.id];
             const end = ends[b.id];
             if (start == end) continue;
 
-            const handler_pc = std.math.cast(u20, positions[pad_id]) orelse
+            const handler_pc = std.math.cast(u20, positions.items[pad_id]) orelse
                 return error.TargetOutOfRange;
             if (catches.items.len > 0) {
                 const last = &catches.items[catches.items.len - 1];
@@ -1852,11 +2044,12 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
     const vlir = try VLirFunction.fromHir(a, func);
     const liveness = try vlir.analyze(a);
     const built = try vlir.buildIntervals(a, &liveness);
-    const spills = try regalloc.linearScan(a, built.intervals, built.fixed, regs);
+    const bounds = try vlir.blockBounds(a);
+    const scan = try regalloc.linearScan(a, built.intervals, built.fixed, bounds, regs);
     try liveness.verifyHandlerLiveIn(built.intervals);
     const save_sets = try regalloc.computeSaves(a, built.intervals, built.call_sites);
 
-    return vlir.rewrite(mem, func, built.intervals, spills, save_sets);
+    return vlir.rewrite(mem, func, &liveness, built.intervals, scan.spill_slots, save_sets);
 }
 
 pub const Compiled = struct {
@@ -1907,9 +2100,10 @@ fn fixedClobbers(insn: VLirInsn) regalloc.RegSet {
 }
 
 fn isDeadDef(intervals: []const Interval, vreg: u32, op_id: u64) bool {
-    const ranges = intervals[vreg].ranges.items;
-    if (ranges.len == 0) return true;
-    return ranges.len == 1 and ranges[0].from == op_id and ranges[0].to == op_id + 1;
+    const iv = &intervals[vreg];
+    if (iv.ranges.items.len == 0) return true;
+    return iv.split_children.items.len == 0 and
+        iv.ranges.items.len == 1 and iv.ranges.items[0].from == op_id and iv.ranges.items[0].to == op_id + 1;
 }
 
 const Home = union(enum) {
@@ -1926,19 +2120,26 @@ const Home = union(enum) {
     }
 };
 
+const SplitMove = struct {
+    pos: u64,
+    src: Home,
+    dst: Home,
+};
+
 const Layout = struct {
     intervals: []Interval,
     env_base: Slot,
 
-    fn homeOf(self: Layout, loc: Location) Home {
+    fn homeOfPiece(self: Layout, iv: *const Interval) Home {
+        if (iv.assigned) |r| return .{ .reg = @intCast(r) };
+        return .{ .slot = self.env_base + @as(Slot, @intCast(iv.spill_slot.?)) };
+    }
+
+    fn homeOf(self: Layout, loc: Location, op_id: u64, mode: Interval.UseMode) Home {
         return switch (loc) {
             .preg => |r| .{ .reg = r },
             .slot => |s| .{ .slot = s },
-            .vreg => |v| blk: {
-                const iv = self.intervals[v];
-                if (iv.assigned) |r| break :blk .{ .reg = @intCast(r) };
-                break :blk .{ .slot = self.env_base + @as(Slot, @intCast(iv.spill_slot.?)) };
-            },
+            .vreg => |v| self.homeOfPiece(self.intervals[v].childAt(op_id, mode)),
         };
     }
 };
@@ -1947,13 +2148,14 @@ const Layout = struct {
 const Site = struct {
     mem: std.mem.Allocator,
     out: *LirAssembler,
+    op_id: u64,
 
     held: [reload_regs.len]Slot = undefined,
     len: usize = 0,
     pending: ?Slot = null,
 
     fn read(self: *Site, loc: Location) !Reg {
-        const home = self.out.layout.homeOf(loc);
+        const home = self.out.layout.homeOf(loc, self.op_id, .use);
         const slot = switch (home) {
             .reg => |r| return r,
             .slot => |s| s,
@@ -1970,7 +2172,7 @@ const Site = struct {
     }
 
     fn write(self: *Site, loc: Location) Reg {
-        return switch (self.out.layout.homeOf(loc)) {
+        return switch (self.out.layout.homeOf(loc, self.op_id, .def)) {
             .reg => |r| r,
             .slot => |s| blk: {
                 self.pending = s;
@@ -2065,9 +2267,40 @@ const LirAssembler = struct {
     frame: Frame,
     arena: std.mem.Allocator,
     save_sets: regalloc.SaveSets,
+    split_moves: []const SplitMove,
+    split_cursor: usize = 0,
 
-    pub fn init(layout: Layout, frame: Frame, arena: std.mem.Allocator, save_sets: regalloc.SaveSets) LirAssembler {
-        return .{ .layout = layout, .frame = frame, .arena = arena, .save_sets = save_sets };
+    pub fn init(
+        layout: Layout,
+        frame: Frame,
+        arena: std.mem.Allocator,
+        save_sets: regalloc.SaveSets,
+        split_moves: []const SplitMove,
+    ) LirAssembler {
+        return .{
+            .layout = layout,
+            .frame = frame,
+            .arena = arena,
+            .save_sets = save_sets,
+            .split_moves = split_moves,
+        };
+    }
+
+    fn hasSplitMovesBefore(self: *const LirAssembler, limit_pos: u64) bool {
+        return self.split_cursor < self.split_moves.len and self.split_moves[self.split_cursor].pos < limit_pos;
+    }
+
+    fn emitSplitMovesBefore(self: *LirAssembler, mem: std.mem.Allocator, limit_pos: u64) !void {
+        while (self.split_cursor < self.split_moves.len and self.split_moves[self.split_cursor].pos < limit_pos) {
+            const pos = self.split_moves[self.split_cursor].pos;
+            var group: std.ArrayList(Move) = .empty;
+            defer group.deinit(self.arena);
+            while (self.split_cursor < self.split_moves.len and self.split_moves[self.split_cursor].pos == pos) : (self.split_cursor += 1) {
+                const sm = self.split_moves[self.split_cursor];
+                try appendMove(self.arena, &group, sm.src, sm.dst);
+            }
+            try self.emitParallel(mem, group.items);
+        }
     }
 
     pub fn deinit(self: *LirAssembler, mem: std.mem.Allocator) void {
@@ -2146,16 +2379,36 @@ const LirAssembler = struct {
         try self.appendReload(mem, .{ .popregs = .{ .mask = @intCast(mask) } });
     }
 
-    fn emitRetTail(self: *LirAssembler, mem: std.mem.Allocator, dst_vreg: ?u32, saved: regalloc.RegSet, fused: bool) !void {
+    fn emitRetTail(self: *LirAssembler, mem: std.mem.Allocator, dst_vreg: ?u32, ret_pos: u64, saved: regalloc.RegSet, fused: bool) !void {
+        const pending_splits = self.hasSplitMovesBefore(ret_pos);
         if (fused) {
-            const v = dst_vreg orelse return;
-            const src_reg: Reg = if (saved & (@as(regalloc.RegSet, 1) << ret) != 0) ret_scratch else ret;
-            try self.emitMove(mem, .{ .reg = src_reg }, self.layout.homeOf(.{ .vreg = v }));
+            const v = dst_vreg orelse {
+                try self.emitSplitMovesBefore(mem, ret_pos);
+                return;
+            };
+            var src_reg: Reg = if (saved & (@as(regalloc.RegSet, 1) << ret) != 0) ret_scratch else ret;
+            if (pending_splits) {
+                if (src_reg == ret) {
+                    try self.appendMov(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
+                    src_reg = ret_scratch;
+                }
+                try self.emitSplitMovesBefore(mem, ret_pos);
+            }
+            try self.emitMove(mem, .{ .reg = src_reg }, self.layout.homeOf(.{ .vreg = v }, ret_pos, .def));
         } else {
             if (dst_vreg) |v| {
-                try self.emitMove(mem, .{ .reg = ret }, self.layout.homeOf(.{ .vreg = v }));
+                if (saved != 0 or pending_splits) {
+                    try self.appendMov(mem, .{ .mov = .{ .dst = ret_scratch, .src = ret } });
+                    try self.emitPopRun(mem, saved);
+                    try self.emitSplitMovesBefore(mem, ret_pos);
+                    try self.emitMove(mem, .{ .reg = ret_scratch }, self.layout.homeOf(.{ .vreg = v }, ret_pos, .def));
+                } else {
+                    try self.emitMove(mem, .{ .reg = ret }, self.layout.homeOf(.{ .vreg = v }, ret_pos, .def));
+                }
+            } else {
+                try self.emitPopRun(mem, saved);
+                try self.emitSplitMovesBefore(mem, ret_pos);
             }
-            try self.emitPopRun(mem, saved);
         }
     }
 
@@ -2169,10 +2422,11 @@ const LirAssembler = struct {
 
         const call_idx = idx;
         const call_insn = b.insns.items[call_idx];
-        const call_pos = b.from + 2 + @as(u64, call_idx) * 2;
-        const saved = self.save_sets.get(call_pos);
+        const bundle_pos = b.from + 2 + @as(u64, start_idx) * 2;
+        const saved = self.save_sets.get(bundle_pos);
         self.cur_origin = b.origins.items[call_idx];
 
+        try self.emitSplitMovesBefore(mem, bundle_pos);
         try self.emitPushRun(mem, saved);
 
         // Emit overflow argument pushes before staging register arguments.
@@ -2181,7 +2435,7 @@ const LirAssembler = struct {
             self.cur_origin = b.origins.items[pi];
             switch (b.insns.items[pi]) {
                 .pusharg => |p| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = bundle_pos };
                     const r = try site.read(p.src);
                     var op: Op = .{};
                     if (p.src == .vreg) op.addReadId(r, p.src.vreg);
@@ -2199,14 +2453,14 @@ const LirAssembler = struct {
         for (mov_start..call_idx) |mi| {
             const m = b.insns.items[mi].mov;
             const dst_reg = m.dst.preg;
-            try appendMove(self.arena, &parallel, self.layout.homeOf(m.src), .{ .reg = dst_reg });
+            try appendMove(self.arena, &parallel, self.layout.homeOf(m.src, bundle_pos, .use), .{ .reg = dst_reg });
             if (m.src == .vreg) op.addReadId(dst_reg, m.src.vreg);
         }
 
         if (call_insn == .gather_rest) {
             const gr = call_insn.gather_rest;
             const clobbered = regRange(@intCast(gr.first), @intCast(max_args - gr.first));
-            const layout_home = self.layout.homeOf(gr.layout);
+            const layout_home = self.layout.homeOf(gr.layout, bundle_pos, .use);
             const layout_in_clobbered = layout_home == .reg and
                 layout_home.reg < @bitSizeOf(regalloc.RegSet) and
                 (clobbered & (@as(regalloc.RegSet, 1) << @intCast(layout_home.reg))) != 0;
@@ -2215,7 +2469,7 @@ const LirAssembler = struct {
             }
             try self.emitParallel(mem, parallel.items);
 
-            var site: Site = .{ .mem = mem, .out = self };
+            var site: Site = .{ .mem = mem, .out = self, .op_id = bundle_pos };
             const layout_reg: Reg = if (layout_in_clobbered) reload_a else try site.read(gr.layout);
             if (gr.layout == .vreg) op.addReadId(layout_reg, gr.layout.vreg);
 
@@ -2240,6 +2494,7 @@ const LirAssembler = struct {
             break :blk d;
         } else null;
 
+        const ret_idx = next_idx;
         const ret_vreg: ?u32 = if (next_idx < b.insns.items.len and
             b.insns.items[next_idx] == .mov and
             b.insns.items[next_idx].mov.dst == .vreg and
@@ -2281,12 +2536,13 @@ const LirAssembler = struct {
             try self.appendOp(mem, .{}, .{ .dropargs = b.insns.items[di].dropargs });
         }
 
-        try self.emitRetTail(mem, ret_vreg, saved, fused);
+        const ret_pos = b.from + 2 + @as(u64, ret_idx) * 2;
+        try self.emitRetTail(mem, ret_vreg, ret_pos, saved, fused);
         return next_idx;
     }
 
-    fn emitGeneric(self: *LirAssembler, mem: std.mem.Allocator, insn: VLirInsn) !void {
-        var site: Site = .{ .mem = mem, .out = self };
+    fn emitGeneric(self: *LirAssembler, mem: std.mem.Allocator, insn: VLirInsn, op_id: u64) !void {
+        var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
         var op: Op = .{};
 
         switch (insn) {
@@ -2354,13 +2610,27 @@ const LirAssembler = struct {
         try site.flush();
     }
 
-    fn emitBlock(self: *LirAssembler, mem: std.mem.Allocator, b: *const LirBlock, intervals: []const Interval) !void {
+    fn emitBlock(
+        self: *LirAssembler,
+        mem: std.mem.Allocator,
+        b: *const LirBlock,
+        intervals: []const Interval,
+        entry_edge_moves: []const Move,
+        exit_edge_moves: []const Move,
+    ) !?usize {
         var i: usize = 0;
+        var term_pc: ?usize = null;
+
+        if (entry_edge_moves.len > 0) {
+            self.cur_origin = if (b.origins.items.len > 0) b.origins.items[0] else .none;
+            try self.emitParallel(mem, entry_edge_moves);
+        }
 
         if (b.entry) {
             self.cur_origin = if (b.origins.items.len > 0) b.origins.items[0] else .none;
             if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .pushframe = self.frame });
 
+            const entry_pos = b.from + 2;
             var entry_moves: std.ArrayList(Move) = .empty;
             defer entry_moves.deinit(self.arena);
             const OverflowLoad = struct { dst: Location, back: u16, origin: OriginId };
@@ -2371,7 +2641,7 @@ const LirAssembler = struct {
                 switch (b.insns.items[i]) {
                     .mov => |m| {
                         if (m.dst == .vreg and m.src == .preg) {
-                            try appendMove(self.arena, &entry_moves, .{ .reg = m.src.preg }, self.layout.homeOf(m.dst));
+                            try appendMove(self.arena, &entry_moves, .{ .reg = m.src.preg }, self.layout.homeOf(m.dst, entry_pos, .def));
                         } else break;
                     },
                     .ldrarg => |x| {
@@ -2386,7 +2656,7 @@ const LirAssembler = struct {
             try self.emitParallel(mem, entry_moves.items);
             for (overflow_loads.items) |ov| {
                 self.cur_origin = ov.origin;
-                switch (self.layout.homeOf(ov.dst)) {
+                switch (self.layout.homeOf(ov.dst, entry_pos, .def)) {
                     .reg => |d| try self.appendReload(mem, .{ .ldrarg = .{ .dst = d, .back = ov.back } }),
                     .slot => |s| {
                         try self.appendReload(mem, .{ .ldrarg = .{ .dst = reload_a, .back = ov.back } });
@@ -2411,12 +2681,14 @@ const LirAssembler = struct {
                         i = try self.emitCallBundle(mem, b, i);
                         continue;
                     }
-                    try self.emitMove(mem, self.layout.homeOf(m.src), self.layout.homeOf(m.dst));
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    try self.emitMove(mem, self.layout.homeOf(m.src, op_id, .use), self.layout.homeOf(m.dst, op_id, .def));
                     i += 1;
                     continue;
                 },
                 .ldrarg => |x| {
-                    switch (self.layout.homeOf(x.dst)) {
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    switch (self.layout.homeOf(x.dst, op_id, .def)) {
                         .reg => |d| try self.appendReload(mem, .{ .ldrarg = .{ .dst = d, .back = x.back } }),
                         .slot => |s| {
                             try self.appendReload(mem, .{ .ldrarg = .{ .dst = reload_a, .back = x.back } });
@@ -2427,7 +2699,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .hget => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const key = try site.read(x.key);
                     const saved = self.save_sets.get(op_id);
@@ -2448,12 +2721,13 @@ const LirAssembler = struct {
                     if (ret_vreg) |v| op.setWriteId(ret, v);
 
                     try self.appendOp(mem, op, .{ .hget = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
-                    try self.emitRetTail(mem, ret_vreg, saved, true);
+                    try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, true);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .cset => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const key = try site.read(x.key);
                     const value = try site.read(x.value);
@@ -2471,11 +2745,12 @@ const LirAssembler = struct {
                     continue;
                 },
                 inline .cget, .cgeti, .isa, .binop, .binopi => |x, tag| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     var op: Op = .{};
                     const saved = self.save_sets.get(op_id);
                     const dead = x.dst == .vreg and isDeadDef(intervals, x.dst.vreg, op_id);
-                    const dst_home = if (dead) null else self.layout.homeOf(x.dst);
+                    const dst_home = if (dead) null else self.layout.homeOf(x.dst, op_id, .def);
                     const dst_reg: Reg = if (dst_home) |h| switch (h) {
                         .reg => |r| r,
                         .slot => if (saved & (@as(regalloc.RegSet, 1) << ret) != 0) ret_scratch else ret,
@@ -2509,7 +2784,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .defclass => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cbase = try site.read(x.cbase);
                     const cref = try site.read(x.cref);
                     const super = try site.read(x.super);
@@ -2530,12 +2806,13 @@ const LirAssembler = struct {
                         .name = x.name,
                         .child = x.child,
                     } });
-                    try self.emitRetTail(mem, ret_vreg, saved, false);
+                    try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defsclass => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const cref = try site.read(x.cref);
                     const saved = self.save_sets.get(op_id);
@@ -2552,12 +2829,13 @@ const LirAssembler = struct {
                         .cref = cref,
                         .child = x.child,
                     } });
-                    try self.emitRetTail(mem, ret_vreg, saved, false);
+                    try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defmodule => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cbase = try site.read(x.cbase);
                     const cref = try site.read(x.cref);
                     const saved = self.save_sets.get(op_id);
@@ -2575,11 +2853,12 @@ const LirAssembler = struct {
                         .name = x.name,
                         .child = x.child,
                     } });
-                    try self.emitRetTail(mem, ret_vreg, saved, false);
+                    try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defmethod => |x| {
+                    try self.emitSplitMovesBefore(mem, op_id);
                     const saved = self.save_sets.get(op_id);
                     try self.emitPushRun(mem, saved);
                     try self.appendOp(mem, .{}, .{ .defmethod = x });
@@ -2588,7 +2867,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .defsmethod => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const cref = try site.read(x.cref);
                     const saved = self.save_sets.get(op_id);
@@ -2607,7 +2887,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .alias => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cref = try site.read(x.cref);
                     const new_name = try site.read(x.new_name);
                     const old_name = try site.read(x.old_name);
@@ -2628,7 +2909,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .leave => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const src = try site.read(x.src);
                     if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .popframe = self.frame });
                     var op: Op = .{};
@@ -2638,7 +2920,8 @@ const LirAssembler = struct {
                     continue;
                 },
                 .throw => |x| {
-                    var site: Site = .{ .mem = mem, .out = self };
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const src = try site.read(x.src);
                     if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .popframe = self.frame });
                     var op: Op = .{};
@@ -2647,12 +2930,26 @@ const LirAssembler = struct {
                     i += 1;
                     continue;
                 },
+                .jump => {
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    if (exit_edge_moves.len > 0) try self.emitParallel(mem, exit_edge_moves);
+                    try self.emitGeneric(mem, insn, op_id);
+                    i += 1;
+                },
+                .brif, .brcmp, .brcmpi => {
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    try self.emitGeneric(mem, insn, op_id);
+                    term_pc = self.currentPosition() - 1;
+                    i += 1;
+                },
                 else => {
-                    try self.emitGeneric(mem, insn);
+                    try self.emitSplitMovesBefore(mem, op_id);
+                    try self.emitGeneric(mem, insn, op_id);
                     i += 1;
                 },
             }
         }
+        return term_pc;
     }
 
     fn nextRetMove(b: *const LirBlock, idx: usize) ?u32 {
@@ -4659,10 +4956,13 @@ test "entryCopies moves a parameter that did not get its argument register" {
     defer built.deinit(allocator);
     // Clear the calling-convention hint so `c` takes r0 instead of r3.
     for (built.intervals) |*iv| iv.hint = null;
-    const spills = try regalloc.linearScan(allocator, built.intervals, built.fixed, num_regs);
-    try std.testing.expectEqual(0, spills);
+    const bounds = try vlir.blockBounds(allocator);
+    defer allocator.free(bounds);
+    var scan = try regalloc.linearScan(allocator, built.intervals, built.fixed, bounds, num_regs);
+    defer scan.deinit(allocator);
+    try std.testing.expectEqual(0, scan.spill_slots);
 
-    const compiled = try vlir.rewrite(allocator, cfg, built.intervals, spills, regalloc.SaveSets.empty);
+    const compiled = try vlir.rewrite(allocator, cfg, &liveness, built.intervals, scan.spill_slots, regalloc.SaveSets.empty);
     defer compiled.deinit(allocator);
     try std.testing.expectEqualSlices(LirInsn, &.{
         .{ .mov = .{ .dst = 0, .src = arg(3) } },
@@ -4856,18 +5156,16 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
 test "a spilled call result is stored from ret_scratch once the call restores over ret" {
     const allocator = std.testing.allocator;
 
+    // `s` (v0) stays live in r0 across `foo`, while `foo`'s result is live into
+    // `rescue` (so it must spill to a slot on definition): `foo` restores r0 and
+    // leaves its return value in `ret_scratch`.
     const cfg = try function_mod.compileScope(allocator, "test",
-        \\ s = foo
-        \\ t = foo
-        \\ a = bar
-        \\ b = baz
-        \\ s.x t
-        \\ s.x t
-        \\ a + b
+        \\ s = baz
+        \\ foo + (begin; bar; rescue; 1; end) + s
     );
     defer cfg.deinit();
 
-    const compiled = try compileWithRegs(allocator, cfg, 2);
+    const compiled = try compileWithRegs(allocator, cfg, 1);
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
@@ -4982,7 +5280,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
     var intervals: [5]Interval = undefined;
     for (&intervals, 0..) |*iv, i| {
         iv.* = Interval.empty(i);
-        try iv.addRange(allocator, i, i + 1);
+        try iv.addRange(allocator, 0, 10);
         iv.setSpillSlot(i);
     }
     defer for (&intervals) |*iv| iv.deinit(allocator);
@@ -4995,10 +5293,11 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
         .{ .slots = 15, .preserved = &.{} },
         allocator,
         regalloc.SaveSets.empty,
+        &.{},
     );
     defer out.deinit(allocator);
 
-    var site: Site = .{ .mem = allocator, .out = &out };
+    var site: Site = .{ .mem = allocator, .out = &out, .op_id = 2 };
 
     try std.testing.expectEqual(reload_a, try site.read(.{ .vreg = 0 }));
     try std.testing.expectEqual(reload_b, try site.read(.{ .vreg = 1 }));

@@ -64,14 +64,24 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
     defer built.deinit(mem);
     const intervals = built.intervals;
 
-    // The spill-slot count comes straight back from the scan.
-    const slots = try regalloc.linearScan(mem, intervals, built.fixed, num_regs);
+    const bounds = try vlir.blockBounds(mem);
+    defer mem.free(bounds);
+
+    var scan = try regalloc.linearScan(mem, intervals, built.fixed, bounds, num_regs);
+    defer scan.deinit(mem);
+    const slots = scan.spill_slots;
 
     // Registers actually touched, which is what a prologue would have to preserve.
     // A number a function's metadata would carry.
     var width: usize = 0;
-    for (intervals) |iv| {
-        if (iv.assigned) |reg| width = @max(width, reg + 1);
+    for (intervals) |*iv| {
+        if (iv.split_children.items.len > 0) {
+            for (iv.split_children.items) |c| {
+                if (c.assigned) |reg| width = @max(width, reg + 1);
+            }
+        } else if (iv.assigned) |reg| {
+            width = @max(width, reg + 1);
+        }
     }
     for (built.fixed[0..@min(built.fixed.len, num_regs)], 0..) |iv, r| {
         if (iv.ranges.items.len > 0) width = @max(width, r + 1);
@@ -88,26 +98,13 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
         try w.print("\n", .{});
     }
 
-    for (intervals) |iv| {
+    for (intervals) |*iv| {
         if (iv.ranges.items.len == 0) continue;
-        try w.print("  v{d} -> ", .{iv.instruction_id});
-        if (iv.assigned) |reg| {
-            try w.print("r{d}", .{reg});
-        } else if (iv.spill_slot) |slot| {
-            try w.print("stack[{d}]", .{slot});
+        if (iv.split_children.items.len > 0) {
+            for (iv.split_children.items) |c| try printInterval(c, w);
         } else {
-            // Neither a register nor a slot: the scan skipped it, which it only
-            // does for intervals with no ranges. Reaching here is a bug.
-            try w.print("?? UNASSIGNED", .{});
+            try printInterval(iv, w);
         }
-        for (iv.ranges.items, 0..) |r, k| {
-            try w.print("{s} {{{d}, {d}}}", .{ if (k == 0) "  " else ",", r.from, r.to });
-        }
-        if (iv.uses.items.len > 0) {
-            try w.print("  uses:", .{});
-            for (iv.uses.items) |u| try w.print(" {d}", .{u.pos});
-        }
-        try w.print("\n", .{});
     }
 
     if (width == 0) return; // nothing got a register; the grid would be empty
@@ -157,10 +154,17 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
                 fixed_busy = true;
             }
             for (intervals) |*iv| {
-                if (iv.assigned != r) continue;
-                if (!iv.covers(row.pos)) continue;
-                if (occupant != null or fixed_busy) collision = true;
-                occupant = iv.instruction_id;
+                if (iv.split_children.items.len > 0) {
+                    for (iv.split_children.items) |c| {
+                        if (c.assigned != r or !c.covers(row.pos)) continue;
+                        if (occupant != null or fixed_busy) collision = true;
+                        occupant = c.instruction_id;
+                    }
+                } else {
+                    if (iv.assigned != r or !iv.covers(row.pos)) continue;
+                    if (occupant != null or fixed_busy) collision = true;
+                    occupant = iv.instruction_id;
+                }
             }
 
             var buf: [24]u8 = undefined;
@@ -197,4 +201,23 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
     try w.print("| ", .{});
     try writeSpaces(w, label_indent);
     try w.print("}}\n", .{});
+}
+
+fn printInterval(iv: *const function_mod.Interval, w: *std.Io.Writer) !void {
+    try w.print("  v{d} -> ", .{iv.instruction_id});
+    if (iv.assigned) |reg| {
+        try w.print("r{d}", .{reg});
+    } else if (iv.spill_slot) |slot| {
+        try w.print("stack[{d}]", .{slot});
+    } else {
+        try w.print("?? UNASSIGNED", .{});
+    }
+    for (iv.ranges.items, 0..) |r, k| {
+        try w.print("{s} {{{d}, {d}}}", .{ if (k == 0) "  " else ",", r.from, r.to });
+    }
+    if (iv.uses.items.len > 0) {
+        try w.print("  uses:", .{});
+        for (iv.uses.items) |u| try w.print(" {d}", .{u.pos});
+    }
+    try w.print("\n", .{});
 }
