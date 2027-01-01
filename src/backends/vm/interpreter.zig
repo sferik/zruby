@@ -913,8 +913,8 @@ pub const VM = struct {
         self.ec.fp = fp;
         self.ec.regs[lir.ret] = result;
         const words = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).insns();
-        if (!fc.flags.caller_has_dropargs and fc.callee_overflow > 0) {
-            sp -= @as(usize, fc.callee_overflow) + 1;
+        if (fc.flags.callee_overflow and !fc.flags.caller_has_dropargs) {
+            sp = belowOverflow(self.ec.stack, sp);
         }
         returnSavedWord(self.ec.stack, &sp, &self.ec.regs, words[fc.pc - 1], savedBefore(words, fc.pc));
         self.ec.sp = sp;
@@ -1447,9 +1447,10 @@ pub const VM = struct {
             return ar.has_rest and !ar.forwards and overflowFor(self.given) > 0;
         }
 
-        /// Words `leave` pops under the frame when the call site has no `dropargs`.
-        inline fn calleeOverflow(self: CallConv) u8 {
-            return if (self.sp > self.base_sp) @intCast(@min(self.sp - self.base_sp - 1, 255)) else 0;
+        /// Whether there are argument slots and their count under the frame, for `leave`
+        /// to pop when the call site has no `dropargs`.
+        inline fn hasOverflow(self: CallConv) bool {
+            return self.sp > self.base_sp;
         }
 
         /// Read 0-indexed argument `i` (`0` is `arg(1)`).
@@ -3332,8 +3333,8 @@ pub const VM = struct {
                     .flags = .{
                         .rest_prebuilt = bound.rest_prebuilt,
                         .caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat,
+                        .callee_overflow = bound.hasOverflow(),
                     },
-                    .callee_overflow = bound.calleeOverflow(),
                 };
                 const st = try self.enterFrameState(fc, blk, passed_blk, fp, sp);
                 regs[lir.arg(0)] = b.self;
@@ -3343,7 +3344,6 @@ pub const VM = struct {
                 const is_bm = def.kind == .bmethod;
                 const caller_has_dropargs = info.argc > lir.max_args or info.flags.has_splat;
                 const callee_argc = def.arity().argc();
-                const callee_overflow = if (callee_argc > lir.max_args and cc.sp > cc.base_sp) callee_argc - lir.max_args else 0;
                 const passed_blk = if (info.flags.has_block) regs[lir.blk_transfer] else .qnil;
                 const fc: FrameCall = .{
                     .pc = @intCast(pc + 1),
@@ -3353,8 +3353,8 @@ pub const VM = struct {
                         .caller_has_dropargs = caller_has_dropargs,
                         .bmethod = is_bm,
                         .kw_consumed = cc.kw_consumed,
+                        .callee_overflow = callee_argc > lir.max_args and cc.hasOverflow(),
                     },
-                    .callee_overflow = @intCast(@min(callee_overflow, 255)),
                 };
                 return self.enterFrameState(fc, target, passed_blk, fp, sp);
             },
@@ -3603,8 +3603,7 @@ pub const VM = struct {
         const fc: FrameCall = .{
             .pc = @intCast(pc + 1),
             .argc = bound.given + 1,
-            .flags = .{ .rest_prebuilt = bound.rest_prebuilt },
-            .callee_overflow = bound.calleeOverflow(),
+            .flags = .{ .rest_prebuilt = bound.rest_prebuilt, .callee_overflow = bound.hasOverflow() },
         };
         return self.enterFrameState(fc, blk, .qnil, fp, sp);
     }
@@ -5414,9 +5413,9 @@ pub const VM = struct {
                 ec.fp = fp;
                 regs[lir.ret] = result;
                 v.reload(stack[fp + frame_method]);
-                if (fc.callee_overflow > 0 and !fc.flags.caller_has_dropargs) {
+                if (fc.flags.callee_overflow and !fc.flags.caller_has_dropargs) {
                     @branchHint(.cold);
-                    sp -= @as(usize, fc.callee_overflow) + 1;
+                    sp = belowOverflow(stack, sp);
                 }
                 const caller_words = v.words();
                 const call_word = caller_words[pc - 1];
@@ -5849,7 +5848,6 @@ pub const VM = struct {
             .pc = caller_pc,
             .argc = @intCast(given + 1),
             .flags = .{ .caller_has_dropargs = false, .bmethod = bm, .reentry = caller_pc != 0 },
-            .callee_overflow = @intCast(@min(callee_overflow, 255)),
         }).toValue();
         self.ec.stack[frame_at + frame_method] = method;
         self.ec.stack[frame_at + frame_block] = blk;
@@ -5895,7 +5893,6 @@ pub const VM = struct {
                 .pc = caller_pc,
                 .argc = @intCast(given + 1),
                 .flags = .{ .rest_prebuilt = true, .caller_has_dropargs = false, .bmethod = bm, .reentry = caller_pc != 0 },
-                .callee_overflow = @intCast(@min(callee_overflow, 255)),
             }).toValue();
         }
 
@@ -5999,10 +5996,16 @@ inline fn savedBefore(words: anytype, pc: usize) u16 {
     };
 }
 
+/// The stack top without the argument slots under a frame at `sp`, whose count is the
+/// word on top of them.
+inline fn belowOverflow(stack: anytype, sp: usize) usize {
+    return sp - @as(usize, @intCast(stack[sp - 1].toInt())) - 1;
+}
+
 /// The `ret_pc` header word: the call that pushed the frame, not just where to resume.
 /// The one place a callee can always find it — a non-spilling call leaves no word below
 /// `fp`, and `leave` restores `sp` to `fp`, so none can be grown for it.
-const FrameCall = bitpack struct(u64) {
+const FrameCall = bitpack struct(u56) {
     /// Where the caller resumes, plus one: `0` means no bytecode caller (a frame
     /// entered from a native, or the top of an `eval`), the test every frame walk
     /// stops on. A native's own frame records it too, for a walk that starts at the
@@ -6013,7 +6016,6 @@ const FrameCall = bitpack struct(u64) {
     /// all diverge from the site's static `argc`. Zero when the frame has no params.
     argc: u16 = 0,
     flags: Flags = .{},
-    callee_overflow: u8 = 0,
 
     const Flags = bitpack struct(u8) {
         /// The `*rest` Array was built at the call boundary and left in
@@ -6029,7 +6031,10 @@ const FrameCall = bitpack struct(u64) {
         /// A re-entry from inside an instruction that published its pc: backtraces
         /// walk on through `pc`, but nothing resumes there or decodes a call at it.
         reentry: bool = false,
-        _pad: u3 = 0,
+        /// The call put argument slots under the frame for the callee, with their count
+        /// on top. `leave` pops them when the call site has no `dropargs` to do it.
+        callee_overflow: bool = false,
+        _pad: u2 = 0,
     };
 
     /// Where the caller resumes, plus one, or `0` at an entry boundary.
@@ -6043,11 +6048,11 @@ const FrameCall = bitpack struct(u64) {
 
     /// A fixnum, so the conservative stack scan reads an integer, not a pointer.
     inline fn toValue(self: FrameCall) Value {
-        return Value.fromInt(@intCast(@as(u64, @bitCast(self))));
+        return Value.fromInt(@intCast(@as(u56, @bitCast(self))));
     }
 
     inline fn fromValue(v: Value) FrameCall {
-        return @bitCast(@as(u64, @intCast(v.toInt())));
+        return @bitCast(@as(u56, @intCast(v.toInt())));
     }
 };
 
