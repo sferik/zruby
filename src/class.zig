@@ -1571,6 +1571,34 @@ pub const RClass = extern struct {
         return collectInstanceMethods(rt, recv, args, .protected, false);
     }
 
+    /// What `undef_method` was called for on `recv` itself, with no method of that name since.
+    fn modUndefinedInstanceMethods(rt: *Runtime, recv: Value) Error!Value {
+        const Collect = struct {
+            mem: std.mem.Allocator,
+            table: *IdTable,
+            names: std.ArrayList(SymbolId) = .empty,
+            failed: bool = false,
+
+            fn visit(self: *@This(), id: SymbolId) void {
+                if (self.table.get(id).? != .qundef) return;
+                self.names.append(self.mem, id) catch {
+                    self.failed = true;
+                };
+            }
+        };
+        const mt = recv.cast(RClass).methodTable();
+        if (!mt.isHeapObject()) return RArray.init(rt, 0, rt.cArray);
+        // Gathered before the Array exists, so nothing moves under the walk.
+        var collect: Collect = .{ .mem = rt.mem, .table = mt.cast(IdTable) };
+        defer collect.names.deinit(rt.mem);
+        collect.table.forEachKey(&collect, Collect.visit);
+        if (collect.failed) return error.OutOfMemory;
+
+        const out = try RArray.init(rt, collect.names.items.len, rt.cArray);
+        for (collect.names.items) |id| out.cast(RArray).pushPresized(rt.heap, rt.id2sym(id));
+        return out;
+    }
+
     fn checkMethodDefined(rt: *Runtime, recv: Value, args: []const Value, comptime filter: MethodFilter) Error!Value {
         if (args.len < 1 or args.len > 3) return rt.raisef(rt.eArgumentError, "wrong number of arguments (given {d}, expected 1..3)", .{args.len});
         const id = try rt.nameArgToId(args[0]);
@@ -2417,6 +2445,7 @@ pub const RClass = extern struct {
         try rt.defineFrozenMethod(rt.cModule, "private_instance_methods", modPrivateInstanceMethods);
         try rt.defineFrozenMethod(rt.cModule, "public_instance_methods", modPublicInstanceMethods);
         try rt.defineFrozenMethod(rt.cModule, "protected_instance_methods", modProtectedInstanceMethods);
+        try rt.defineFrozenMethod(rt.cModule, "undefined_instance_methods", modUndefinedInstanceMethods);
         try rt.defineFrozenMethod(rt.cModule, "method_defined?", modMethodDefined);
         try rt.defineFrozenMethod(rt.cModule, "public_method_defined?", modPublicMethodDefined);
         try rt.defineFrozenMethod(rt.cModule, "private_method_defined?", modPrivateMethodDefined);
