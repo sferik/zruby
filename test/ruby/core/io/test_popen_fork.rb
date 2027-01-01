@@ -94,6 +94,11 @@ class TestIOPopenFork < ZRuby::TestCase
     reader&.close
   end
 
+  def test_the_stdio_of_the_child_is_blocking
+    assert_equal "[false, false]", IO.popen("-", "r+") { |io| io ? io.read : print([$stdin.nonblock?, $stdout.nonblock?].inspect) }
+    assert_equal "false", IO.popen("-") { |io| io ? io.read : print($stdout.nonblock?.inspect) }
+  end
+
   def test_the_child_can_exec_a_program
     { "r+" => "through cat", "w" => nil }.each do |mode, expected|
       reader, writer = IO.pipe

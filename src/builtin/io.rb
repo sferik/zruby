@@ -666,6 +666,8 @@ class IO
         ours.close
         $stdin.reopen(theirs) if piped.include?(0)
         $stdout.reopen(theirs) if piped.include?(1)
+        # Our pipes are nonblocking, which a program that the child may `exec` doesn't expect.
+        Primitive.rb_builtin_io_set_nonblock(theirs, false)
         theirs.close
         return nil unless block_given?
         # The child ends with the block, whichever way the block ends: no `ensure` or
