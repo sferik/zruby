@@ -16,6 +16,7 @@ const RNumeric = @import("../numeric.zig").RNumeric;
 const RFloat = @import("../numeric.zig").RFloat;
 const RException = @import("../exception.zig").RException;
 const RMethod = @import("../method.zig").RMethod;
+const RMethodObj = @import("../method.zig").RMethodObj;
 const RMethodDef = @import("../method.zig").RMethodDef;
 const RBlock = @import("../method.zig").RBlock;
 const data_mod = @import("../data.zig");
@@ -1268,7 +1269,7 @@ pub export fn rb_get_kwargs(
 }
 
 pub export fn rb_keyword_given_p() callconv(.c) c_int {
-    return 0;
+    return @intFromBool(getActiveRuntime().vm.cextKeywords());
 }
 
 // ============================================================================
@@ -1307,8 +1308,8 @@ fn callSuperCArgs(rt: *Runtime, entry: Value, id: SymbolId, recv: Value, c_args:
 }
 
 /// What `super` does when there is no method above the running one.
-fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize, kw_splat: bool) Error!Value {
-    if (kw_splat and c_args.len > 0 and toVal(rt, c_args[c_args.len - 1]).isHash()) {
+fn superMissing(rt: *Runtime, id: SymbolId, c_args: []const usize, kw_splat: c_int) Error!Value {
+    if (passesKeywords(rt, c_args, kw_splat)) {
         if (rt.findMethodMissing(rt.vm.cextSelf())) |m| if (!Runtime.isDefaultMethodMissing(m.cast(RMethod).body())) {
             const full = try rt.mem.alloc(usize, c_args.len + 1);
             defer rt.mem.free(full);
@@ -1346,8 +1347,9 @@ pub export fn zruby_funcallv(c_recv: usize, mid: usize, argc: c_int, argv: ?[*]c
 
 pub export fn zruby_funcallv_kw(c_recv: usize, mid: usize, argc: c_int, argv: ?[*]const usize, kw_splat: c_int) callconv(.c) usize {
     const rt = getActiveRuntime();
-    if (kw_splat == 0 or argc <= 0 or !toVal(rt, argv.?[@intCast(argc - 1)]).isHash()) return zruby_funcallv(c_recv, mid, argc, argv);
-    return toC(rt, unwrap(rt, sendWithKeywords(rt, toVal(rt, c_recv), cIdToSymId(rt, mid), argv.?[0..@intCast(argc)], .qnil)));
+    const c_args = cArgs(argc, argv);
+    if (!passesKeywords(rt, c_args, kw_splat)) return zruby_funcallv(c_recv, mid, argc, argv);
+    return toC(rt, unwrap(rt, sendWithKeywords(rt, toVal(rt, c_recv), cIdToSymId(rt, mid), c_args, .qnil)));
 }
 
 /// `recv.mid(*c_args[0...-1], **c_args[-1])`. Keywords exist only at a Ruby call
@@ -1357,12 +1359,41 @@ fn sendWithKeywords(rt: *Runtime, recv_arg: Value, id: SymbolId, c_args: []const
     defer scope.release();
     const recv = scope.holdRef(recv_arg);
     const blk = scope.holdRef(blk_arg);
-    const positional = scope.holdRef(try RArray.init(rt, c_args.len - 1, rt.cArray));
-    for (c_args[0 .. c_args.len - 1]) |a| positional.get().cast(RArray).pushPresized(rt.heap, toVal(rt, a));
+    const positional = scope.holdRef(try positionalCArgs(rt, c_args));
     const kw = scope.holdRef(toVal(rt, c_args[c_args.len - 1]));
     const send_kw_id = try rt.intern("__send_kw");
     const zruby = rt.lookupConstant("ZRuby") orelse return rt.raiseWith(rt.eRuntimeError, "ZRuby module missing");
     return rt.dispatchWithBlock(send_kw_id, zruby, &.{ recv.get(), rt.id2sym(id), positional.get(), kw.get() }, blk.get());
+}
+
+/// `callSuperCArgs`, with the last of `c_args` as keywords.
+fn callSuperWithKeywords(rt: *Runtime, entry_arg: Value, recv_arg: Value, c_args: []const usize, blk_arg: Value) Error!Value {
+    const scope = rt.newScope();
+    defer scope.release();
+    const entry = scope.holdRef(entry_arg);
+    const recv = scope.holdRef(recv_arg);
+    const blk = scope.holdRef(blk_arg);
+    const resolved = scope.holdRef(rt.resolveZSuper(rt.classOf(recv.get()), entry.get()) orelse
+        return superMissing(rt, entry.get().cast(RMethod).name, c_args, 1));
+    const owner = resolved.get().cast(RMethod).owner;
+    const method = scope.holdRef(try RMethodObj.init(rt, rt.cMethod, recv.get(), rt.realClassOf(recv.get()), owner, resolved.get()));
+    const positional = scope.holdRef(try positionalCArgs(rt, c_args));
+    const kw = scope.holdRef(toVal(rt, c_args[c_args.len - 1]));
+    const call_kw_id = try rt.intern("__call_kw");
+    const zruby = rt.lookupConstant("ZRuby") orelse return rt.raiseWith(rt.eRuntimeError, "ZRuby module missing");
+    return rt.dispatchWithBlock(call_kw_id, zruby, &.{ method.get(), positional.get(), kw.get() }, blk.get());
+}
+
+/// An Array of all but the last of `c_args`, which is the keywords.
+fn positionalCArgs(rt: *Runtime, c_args: []const usize) Error!Value {
+    const positional = try RArray.init(rt, c_args.len - 1, rt.cArray);
+    for (c_args[0 .. c_args.len - 1]) |a| positional.cast(RArray).pushPresized(rt.heap, toVal(rt, a));
+    return positional;
+}
+
+/// Whether a call with `kw_splat` passes its last argument as keywords.
+fn passesKeywords(rt: *Runtime, c_args: []const usize, kw_splat: c_int) bool {
+    return kw_splat != 0 and c_args.len > 0 and toVal(rt, c_args[c_args.len - 1]).isHash();
 }
 
 pub export fn rb_check_funcall(c_recv: usize, mid: usize, argc: c_int, argv: ?[*]const usize) callconv(.c) usize {
@@ -1374,11 +1405,10 @@ pub export fn rb_check_funcall(c_recv: usize, mid: usize, argc: c_int, argv: ?[*
 }
 
 pub export fn rb_call_super(argc: c_int, argv: ?[*]const usize) callconv(.c) usize {
-    return callSuper(argc, argv, false);
+    return rb_call_super_kw(argc, argv, 0);
 }
 
-/// `kw_splat` only reaches `method_missing` so far.
-fn callSuper(argc: c_int, argv: ?[*]const usize, kw_splat: bool) usize {
+pub export fn rb_call_super_kw(argc: c_int, argv: ?[*]const usize, kw_splat: c_int) callconv(.c) usize {
     const rt = getActiveRuntime();
     const cur_method = rt.vm.cextMethod();
     if (!cur_method.isHeapObject() or cur_method.header().bits.layout != .method) {
@@ -1391,11 +1421,11 @@ fn callSuper(argc: c_int, argv: ?[*]const usize, kw_splat: bool) usize {
     const super_entry = unwrap(rt, rt.superCallee(rt.classOf(recv), start, found));
 
     // `superCallee` may allocate, so self and the block are read from the frame after it.
-    return toC(rt, unwrap(rt, callSuperCArgs(rt, super_entry, name, rt.vm.cextSelf(), cArgs(argc, argv), rt.vm.cextBlock())));
-}
-
-pub export fn rb_call_super_kw(argc: c_int, argv: ?[*]const usize, kw_splat: c_int) callconv(.c) usize {
-    return callSuper(argc, argv, kw_splat != 0);
+    const c_args = cArgs(argc, argv);
+    if (passesKeywords(rt, c_args, kw_splat)) {
+        return toC(rt, unwrap(rt, callSuperWithKeywords(rt, super_entry, rt.vm.cextSelf(), c_args, rt.vm.cextBlock())));
+    }
+    return toC(rt, unwrap(rt, callSuperCArgs(rt, super_entry, name, rt.vm.cextSelf(), c_args, rt.vm.cextBlock())));
 }
 
 pub export fn rb_class_new_instance(argc: c_int, argv: ?[*]const usize, c_klass: usize) callconv(.c) usize {
@@ -1409,11 +1439,12 @@ pub export fn rb_class_new_instance(argc: c_int, argv: ?[*]const usize, c_klass:
 
 pub export fn rb_class_new_instance_kw(argc: c_int, argv: ?[*]const usize, c_klass: usize, kw_splat: c_int) callconv(.c) usize {
     const rt = getActiveRuntime();
-    if (kw_splat == 0 or argc <= 0 or !toVal(rt, argv.?[@intCast(argc - 1)]).isHash()) return rb_class_new_instance(argc, argv, c_klass);
+    const c_args = cArgs(argc, argv);
+    if (!passesKeywords(rt, c_args, kw_splat)) return rb_class_new_instance(argc, argv, c_klass);
     const scope = rt.newScope();
     defer scope.release();
     const obj = scope.holdRef(unwrap(rt, RClass.classAllocate(rt, toVal(rt, c_klass))));
-    _ = unwrap(rt, sendWithKeywords(rt, obj.get(), .initialize, argv.?[0..@intCast(argc)], rt.vm.cextBlock()));
+    _ = unwrap(rt, sendWithKeywords(rt, obj.get(), .initialize, c_args, rt.vm.cextBlock()));
     return toC(rt, obj.get());
 }
 

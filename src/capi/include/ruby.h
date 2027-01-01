@@ -712,7 +712,7 @@ int rb_const_defined_at(VALUE klass, ID id);
 #define RB_NO_KEYWORDS          0x00
 #define RB_PASS_KEYWORDS        0x01
 #define RB_PASS_EMPTY_KEYWORDS  0x02
-#define RB_PASS_CALLED_KEYWORDS 0x03
+#define RB_PASS_CALLED_KEYWORDS !!rb_keyword_given_p()
 #define RB_SCAN_ARGS_PASS_CALLED_KEYWORDS 0
 #define RB_SCAN_ARGS_KEYWORDS 1
 #define RB_SCAN_ARGS_LAST_HASH_KEYWORDS 3

@@ -631,4 +631,11 @@ module ZRuby
   def self.__send_kw recv, mid, args, kw, &blk
     SEND.bind_call(recv, mid, *args, **kw, &blk)
   end
+
+  # The same for a method that is already found (`rb_call_super_kw`).
+  # @frozen
+  #: (Method, Array[untyped], Hash[untyped, untyped]) ?{ (*untyped) -> untyped } -> untyped
+  def self.__call_kw method, args, kw, &blk
+    method.call(*args, **kw, &blk)
+  end
 end
