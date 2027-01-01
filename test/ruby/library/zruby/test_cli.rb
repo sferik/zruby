@@ -176,4 +176,20 @@ class TestCLI < ZRuby::TestCase
       assert_equal [RbConfig.ruby, "exec", "--help"].inspect, out.lines.last.chomp
     end
   end
+
+  def test_relocated_binary_loads_rubygems
+    relocated = "/tmp/zruby-reloc-#{Process.pid}-#{rand(1_000_000)}"
+    begin
+      File.link RbConfig.ruby, relocated
+    rescue SystemCallError
+      FileUtils.cp RbConfig.ruby, relocated
+    end
+    File.chmod 0o755, relocated
+    code = 'require "rubygems"; puts Gem::VERSION; p $LOAD_PATH.none? { |p| p.start_with?("//") }'
+    out = IO.popen([relocated, "run", "-e", code], err: [:child, :out], &:read)
+    assert_equal 0, $?.exitstatus, out
+    assert_equal "#{Gem::VERSION}\ntrue\n", out
+  ensure
+    File.delete relocated if relocated && File.exist?(relocated)
+  end
 end

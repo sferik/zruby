@@ -2055,7 +2055,7 @@ pub const Runtime = struct {
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = std.process.executablePath(io, &exe_buf) catch return;
         const bin = std.fs.path.dirname(exe_buf[0..n]) orelse return;
-        const prefix = std.fs.path.dirname(bin) orelse return;
+        const prefix = std.mem.trimEnd(u8, std.fs.path.dirname(bin) orelse "/", "/");
 
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const raw_dir = std.fmt.bufPrint(&buf, "{s}/lib/zruby/{s}", .{ prefix, version.ruby_version }) catch return;
