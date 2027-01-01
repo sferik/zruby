@@ -8,6 +8,12 @@ const FreeReg = union(enum) {
     assigned_split_before: u64, // register available only until this position
 };
 
+pub const BlockBounds = struct {
+    from: u64,
+    to: u64,
+    loop_depth: u16 = 0,
+};
+
 pub const ScanResult = struct {
     spill_slots: u64,
     /// Split children created during the scan (parents stay in `intervals`).
@@ -52,7 +58,7 @@ pub fn buildUnhandled(mem: std.mem.Allocator, intervals: []Interval) !UnhandledQ
 /// `assigned == reg`). Entries beyond `num_regs` or with no ranges are ignored.
 /// Returns the number of spill slots allocated.
 pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, fixed: []const Interval, num_regs: usize) !u64 {
-    var walker = try Walker.init(mem, intervals, fixed, num_regs, false);
+    var walker = try Walker.init(mem, intervals, fixed, &.{}, num_regs, false);
     defer walker.deinit();
     var res = try walker.walk();
     std.debug.assert(res.children.len == 0);
@@ -60,28 +66,94 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, fixed: []const 
     return res.spill_slots;
 }
 
-/// Wimmer Figure 2 with interval splitting enabled (Figures 4 & 5).
+/// Wimmer Figure 2 with interval splitting enabled (Figures 4, 5 and §4.1).
 ///
-/// Caller owns the returned `ScanResult` and must `deinit` it after rewriting / `computeSaves`.
+/// `blocks` provides sorted basic block bounds and loop depths so split positions
+/// can be moved to block boundaries and out of loops. Caller owns the returned
+/// `ScanResult` and must `deinit` it after rewriting / `computeSaves`.
 pub fn linearScanSplit(
     mem: std.mem.Allocator,
     intervals: []Interval,
     fixed: []const Interval,
+    blocks: []const BlockBounds,
     num_regs: usize,
 ) !ScanResult {
-    var walker = try Walker.init(mem, intervals, fixed, num_regs, true);
+    var walker = try Walker.init(mem, intervals, fixed, blocks, num_regs, true);
     defer walker.deinit();
     return walker.walk();
 }
 
-/// Odd position immediately before `pos` (Wimmer §2.5: instructions are even,
-/// mid-block split moves sit on odd slots between them).
-fn snapSplitPos(pos: u64) u64 {
+fn blockIndexFor(blocks: []const BlockBounds, pos: u64) ?usize {
+    var lo: usize = 0;
+    var hi: usize = blocks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (pos < blocks[mid].from) {
+            hi = mid;
+        } else if (pos >= blocks[mid].to) {
+            lo = mid + 1;
+        } else {
+            return mid;
+        }
+    }
+    return null;
+}
+
+fn isBlockBegin(blocks: []const BlockBounds, pos: u64) bool {
+    var lo: usize = 0;
+    var hi: usize = blocks.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (pos < blocks[mid].from) {
+            hi = mid;
+        } else if (pos > blocks[mid].from) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Keep block boundaries even (resolved on CFG edges); otherwise snap to the
+/// odd position immediately before `pos` (Wimmer §2.5).
+fn snapSplitPos(blocks: []const BlockBounds, pos: u64) u64 {
+    if (isBlockBegin(blocks, pos)) return pos;
     return (pos - 1) | 1;
 }
 
-fn canSplitBefore(start: u64, limit: u64) bool {
-    return limit > start and snapSplitPos(limit) > start;
+fn canSplitBefore(blocks: []const BlockBounds, start: u64, limit: u64) bool {
+    return limit > start and snapSplitPos(blocks, limit) > start;
+}
+
+/// Wimmer §4.1 (Figures 7 & 8) / Graal `findOptimalSplitPos`: move a split
+/// position in `[min_pos, max_pos]` to a block boundary outside loops when
+/// possible, or snap to an odd mid-block position before `max_pos`.
+fn findOptimalSplitPos(blocks: []const BlockBounds, iv: *const Interval, min_pos: u64, max_pos: u64) u64 {
+    std.debug.assert(min_pos <= max_pos);
+    if (blocks.len == 0 or min_pos == max_pos) return snapSplitPos(blocks, max_pos);
+
+    const min_block = blockIndexFor(blocks, min_pos - 1) orelse return snapSplitPos(blocks, max_pos);
+    const max_block = blockIndexFor(blocks, max_pos - 1) orelse return snapSplitPos(blocks, max_pos);
+    if (min_block == max_block) return snapSplitPos(blocks, max_pos);
+
+    if (iv.hasHoleBefore(max_pos) and !isBlockBegin(blocks, max_pos)) {
+        return snapSplitPos(blocks, max_pos);
+    }
+
+    var opt = blocks[max_block].to;
+    if (opt > max_pos) opt = blocks[max_block].from;
+    var min_depth = blocks[max_block].loop_depth;
+    var idx = max_block;
+    while (min_depth > 0 and idx > min_block) {
+        idx -= 1;
+        if (blocks[idx].loop_depth < min_depth) {
+            min_depth = blocks[idx].loop_depth;
+            opt = blocks[idx].to;
+        }
+    }
+    std.debug.assert(min_pos <= opt and opt <= max_pos);
+    return snapSplitPos(blocks, opt);
 }
 
 const Blocked = union(enum) {
@@ -91,6 +163,7 @@ const Blocked = union(enum) {
 
 const Walker = struct {
     mem: std.mem.Allocator,
+    blocks: []const BlockBounds,
     unhandled: UnhandledQueue,
     children: std.ArrayList(*Interval) = .empty,
     active: std.ArrayList(*Interval) = .empty,
@@ -113,6 +186,7 @@ const Walker = struct {
         mem: std.mem.Allocator,
         intervals: []Interval,
         fixed: []const Interval,
+        blocks: []const BlockBounds,
         num_regs: usize,
         enable_splitting: bool,
     ) !Walker {
@@ -137,6 +211,7 @@ const Walker = struct {
 
         return .{
             .mem = mem,
+            .blocks = blocks,
             .unhandled = unhandled,
             .inactive_fixed = inactive_fixed,
             .free_until_pos = free_until_pos,
@@ -176,31 +251,43 @@ const Walker = struct {
     fn splitChild(self: *Walker, iv: *Interval, split_pos: u64) !*Interval {
         try self.children.ensureUnusedCapacity(self.mem, 1);
         const child = try iv.split(self.mem, split_pos);
+        if (isBlockBegin(self.blocks, split_pos)) child.insert_move_when_activated = false;
         self.children.appendAssumeCapacity(child);
         return child;
     }
 
-    fn splitBefore(self: *Walker, iv: *Interval, limit: u64) !?*Interval {
-        const opt = snapSplitPos(@min(limit, iv.end()));
+    fn splitBeforeUsage(self: *Walker, iv: *Interval, min_pos: u64, max_pos: u64) !?*Interval {
+        const hi = @min(max_pos, iv.end());
+        const lo = @min(min_pos, hi);
+        const opt = findOptimalSplitPos(self.blocks, iv, lo, hi);
         if (opt <= iv.start() or opt >= iv.end()) return null;
         const child = try self.splitChild(iv, opt);
         try self.unhandled.push(self.mem, child);
         return child;
     }
 
-    /// Split an evicted active interval at `position`: re-queue any tail before
-    /// its next use after `position`, and spill the remainder from
-    /// `snapSplitPos(position)` (or spill whole if unused before `position`).
+    fn splitWhenPartialRegAvailable(self: *Walker, iv: *Interval, available_until: u64) !void {
+        const prev = iv.prevUseAtOrBefore(available_until) orelse 0;
+        const min_split = @max(prev, iv.start() + 1);
+        const child = try self.splitBeforeUsage(iv, min_split, available_until);
+        std.debug.assert(child != null);
+    }
+
+    /// Split an evicted active interval at or before `position`: re-queue any
+    /// tail before its next use after `position`, and spill the remainder at an
+    /// optimal point in `(prev_use, position]` (or spill whole if unused before
+    /// `position`).
     fn splitForSpilling(self: *Walker, it: *Interval, position: u64) !void {
         for (it.uses.items) |u| {
-            if (u.pos > position and canSplitBefore(position, u.pos)) {
-                _ = try self.splitBefore(it, u.pos);
+            if (u.pos > position and canSplitBefore(self.blocks, position, u.pos)) {
+                _ = try self.splitBeforeUsage(it, position + 1, u.pos);
                 break;
             }
         }
 
-        if (it.prevUseBefore(position) != null) {
-            const opt = snapSplitPos(position);
+        if (it.prevUseBefore(position)) |prev_use| {
+            const min_split = @max(prev_use + 1, it.start() + 1);
+            const opt = findOptimalSplitPos(self.blocks, it, @min(min_split, position), position);
             if (opt > it.start() and opt < it.end()) {
                 const spilled_part = try self.splitChild(it, opt);
                 self.assignSpillSlot(spilled_part);
@@ -294,8 +381,7 @@ const Walker = struct {
             switch (self.tryAllocateFreeReg(current)) {
                 .assigned => {}, // success
                 .assigned_split_before => |limit| {
-                    const child = try self.splitBefore(current, limit);
-                    std.debug.assert(child != null);
+                    try self.splitWhenPartialRegAvailable(current, limit);
                 },
                 .failed => switch (self.allocateBlockedReg(current)) {
                     // "assign spill slot to current": every other interval is needed
@@ -306,8 +392,8 @@ const Walker = struct {
                         self.assignSpillSlot(current);
                         if (self.enable_splitting) {
                             for (current.uses.items) |u| {
-                                if (canSplitBefore(current.start(), u.pos)) {
-                                    _ = try self.splitBefore(current, u.pos);
+                                if (canSplitBefore(self.blocks, current.start(), u.pos)) {
+                                    _ = try self.splitBeforeUsage(current, current.start() + 1, u.pos);
                                     break;
                                 }
                             }
@@ -324,8 +410,7 @@ const Walker = struct {
                         // Figure 5: if current intersects with the fixed interval
                         // for reg then split current before this intersection.
                         if (self.enable_splitting and !current.endsBefore(self.block_pos[reg])) {
-                            const child = try self.splitBefore(current, self.block_pos[reg]);
-                            std.debug.assert(child != null);
+                            try self.splitWhenPartialRegAvailable(current, self.block_pos[reg]);
                             split_for_fixed = true;
                         }
 
@@ -468,7 +553,7 @@ const Walker = struct {
             const min_partial = current.start() + 1 + (if (current.isSplitChild()) @as(u64, 2) else 0);
             if (current.hint) |h| {
                 if (h < self.free_until_pos.len and self.free_until_pos[h] > min_partial and
-                    canSplitBefore(current.start(), self.free_until_pos[h]))
+                    canSplitBefore(self.blocks, current.start(), self.free_until_pos[h]))
                 {
                     current.assigned = h;
                     return .{ .assigned_split_before = self.free_until_pos[h] };
@@ -476,7 +561,7 @@ const Walker = struct {
             }
             var max_partial_reg: ?usize = null;
             for (self.free_until_pos, 0..) |pos, r| {
-                if (pos <= min_partial or !canSplitBefore(current.start(), pos)) continue;
+                if (pos <= min_partial or !canSplitBefore(self.blocks, current.start(), pos)) continue;
                 if (max_partial_reg == null or pos > self.free_until_pos[max_partial_reg.?]) {
                     max_partial_reg = r;
                 }
@@ -540,7 +625,7 @@ const Walker = struct {
         var best: u64 = 0;
         for (self.next_use_pos, 0..) |pos, r| {
             const usable = current.endsBefore(self.block_pos[r]) or
-                (self.enable_splitting and canSplitBefore(position, self.block_pos[r]));
+                (self.enable_splitting and canSplitBefore(self.blocks, position, self.block_pos[r]));
             if (!usable) continue;
             if (best_reg == null or pos > best) {
                 best_reg = r;
@@ -1277,7 +1362,7 @@ test "linearScanSplit assigns a partial free register and splits before intersec
     });
     defer freeFixture(mem, intervals);
 
-    var res = try linearScanSplit(mem, intervals, &.{}, 2);
+    var res = try linearScanSplit(mem, intervals, &.{}, &.{}, 2);
     defer res.deinit(mem);
 
     const c = &intervals[2];
@@ -1302,7 +1387,7 @@ test "linearScanSplit splits around fixed clobbers and reuses one canonical spil
     });
     defer freeFixture(mem, intervals);
 
-    var res = try linearScanSplit(mem, intervals, fixed, 1);
+    var res = try linearScanSplit(mem, intervals, fixed, &.{}, 1);
     defer res.deinit(mem);
 
     const v = &intervals[0];
@@ -1324,7 +1409,7 @@ test "linearScanSplit splits evicted active and inactive blockers, and spills cu
         });
         defer freeFixture(mem, intervals);
 
-        var res = try linearScanSplit(mem, intervals, &.{}, 1);
+        var res = try linearScanSplit(mem, intervals, &.{}, &.{}, 1);
         defer res.deinit(mem);
 
         try testing.expectEqual(1, res.spill_slots);
@@ -1343,7 +1428,7 @@ test "linearScanSplit splits evicted active and inactive blockers, and spills cu
         });
         defer freeFixture(mem, intervals);
 
-        var res = try linearScanSplit(mem, intervals, &.{}, 1);
+        var res = try linearScanSplit(mem, intervals, &.{}, &.{}, 1);
         defer res.deinit(mem);
 
         try testing.expectEqual(1, res.spill_slots);
@@ -1362,7 +1447,7 @@ test "linearScanSplit splits evicted active and inactive blockers, and spills cu
         });
         defer freeFixture(mem, intervals);
 
-        var res = try linearScanSplit(mem, intervals, &.{}, 2);
+        var res = try linearScanSplit(mem, intervals, &.{}, &.{}, 2);
         defer res.deinit(mem);
 
         try testing.expectEqual(0, res.spill_slots);
@@ -1386,7 +1471,7 @@ test "linearScanSplit splits evicted active and inactive blockers, and spills cu
         });
         defer freeFixture(mem, intervals);
 
-        var res = try linearScanSplit(mem, intervals, fixed, 1);
+        var res = try linearScanSplit(mem, intervals, fixed, &.{}, 1);
         defer res.deinit(mem);
 
         try testing.expectEqual(0, intervals[1].childAt(10, .use).assigned);
@@ -1404,7 +1489,7 @@ test "computeSaves respects split children and skips spilled segments" {
     });
     defer freeFixture(mem, intervals);
 
-    var res = try linearScanSplit(mem, intervals, &.{}, 1);
+    var res = try linearScanSplit(mem, intervals, &.{}, &.{}, 1);
     defer res.deinit(mem);
 
     const saves = try computeSaves(mem, intervals, &.{
@@ -1415,4 +1500,35 @@ test "computeSaves respects split children and skips spilled segments" {
 
     try testing.expectEqual(maskOf(&.{0}), saves.get(16));
     try testing.expectEqual(maskOf(&.{0}), saves.get(28));
+}
+
+test "linearScanSplit moves split positions to block boundaries and out of loops" {
+    const mem = testing.allocator;
+    // Wimmer Figure 7: B0 [0, 10) depth 0, B1 [10, 26) depth 1 (loop), B2 [26, 36) depth 0.
+    // `x` is defined in B0 and next used in B2; `y` evicts `x` inside loop B1.
+    // Optimal split position hoists the spill to boundary 10 and reload to boundary 26.
+    const blocks = [_]BlockBounds{
+        .{ .from = 0, .to = 10, .loop_depth = 0 },
+        .{ .from = 10, .to = 26, .loop_depth = 1 },
+        .{ .from = 26, .to = 36, .loop_depth = 0 },
+    };
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 32 }}, .uses = &.{ 4, 30 } },
+        .{ .id = 2, .ranges = &.{.{ .from = 16, .to = 24 }}, .uses = &.{ 16, 22 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    var res = try linearScanSplit(mem, intervals, &.{}, &blocks, 1);
+    defer res.deinit(mem);
+
+    const x = &intervals[0];
+    try testing.expectEqual(1, res.spill_slots);
+    try testing.expectEqual(3, x.split_children.items.len);
+    try testing.expectEqual(10, x.split_children.items[0].end());
+    try testing.expectEqual(10, x.split_children.items[1].start());
+    try testing.expectEqual(26, x.split_children.items[1].end());
+    try testing.expectEqual(26, x.split_children.items[2].start());
+    try testing.expect(!x.split_children.items[1].insert_move_when_activated);
+    try testing.expect(!x.split_children.items[2].insert_move_when_activated);
+    try expectValidSplitAllocation(mem, intervals, &.{});
 }
