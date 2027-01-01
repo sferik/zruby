@@ -1000,3 +1000,43 @@ test "computeSaves saves only what a leaf call clobbers" {
 
     try testing.expectEqual(clobbered, saves.get(6));
 }
+
+test "Interval.split partitions ranges and uses and keeps split_children sorted" {
+    const mem = testing.allocator;
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{ .{ .from = 4, .to = 14 }, .{ .from = 20, .to = 30 } }, .uses = &.{ 4, 10, 22, 28 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    const parent = &intervals[0];
+    // Split in the middle of the second range first, then split the first range:
+    // split_children must stay sorted by start().
+    const tail = try parent.split(mem, 25);
+    defer {
+        tail.deinit(mem);
+        mem.destroy(tail);
+    }
+    const mid = try parent.split(mem, 9);
+    defer {
+        mid.deinit(mem);
+        mem.destroy(mid);
+    }
+
+    try testing.expectEqual(3, parent.split_children.items.len);
+    try testing.expectEqual(parent, parent.split_children.items[0]);
+    try testing.expectEqual(mid, parent.split_children.items[1]);
+    try testing.expectEqual(tail, parent.split_children.items[2]);
+
+    try testing.expectEqual(4, parent.start());
+    try testing.expectEqual(9, parent.end());
+    try testing.expectEqual(9, mid.start());
+    try testing.expectEqual(25, mid.end());
+    try testing.expectEqual(25, tail.start());
+    try testing.expectEqual(30, tail.end());
+
+    try testing.expectEqual(parent, parent.childAt(4, .def));
+    try testing.expectEqual(mid, parent.childAt(10, .use));
+    try testing.expectEqual(mid, parent.childAt(22, .use));
+    try testing.expectEqual(tail, parent.childAt(28, .use));
+    try testing.expectEqual(tail, parent.childAt(30, .use));
+}
