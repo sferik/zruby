@@ -2089,7 +2089,10 @@ fn insnClobbers(insn: VLirInsn) regalloc.RegSet {
 
 /// Registers blocked via fixed intervals: non-reentering instructions only
 /// overwrite a small window, so steering live values out of that window avoids
-/// saving or spilling them altogether.
+/// saving or spilling them altogether. Reentering calls stay unblocked here
+/// because `pushregs` + fused `call.saved` beats spilling across calls in the
+/// VM interpreter; a native JIT backend using `regalloc.linearScan` should
+/// instead add caller-saved registers to `fixed` at call sites.
 fn fixedClobbers(insn: VLirInsn) regalloc.RegSet {
     if (insn.reenters()) return 0;
     return switch (insn) {
