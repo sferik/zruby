@@ -15,6 +15,15 @@ class TestMarshalLoadProc < ZRuby::TestCase
     def marshal_load(cents) = @cents = cents
   end
 
+  class Label
+    def _dump(_) = "a"
+    def self._load(text) = "label " + text
+  end
+
+  class BinaryLabel < Label
+    def _dump(_) = "a".b
+  end
+
   def seen(obj, **opts)
     values = []
     Marshal.load(Marshal.dump(obj), proc { |v| values << v; v }, **opts)
@@ -44,6 +53,26 @@ class TestMarshalLoadProc < ZRuby::TestCase
   def test_links_to_an_object_marshal_load_built
     money = Money.new(5)
     assert_equal [Integer, Money, Array], seen([money, money]).map(&:class)
+  end
+
+  # The encoding of the dumped String makes the difference, as in CRuby.
+  def test_links_to_an_object_load_built
+    plain = BinaryLabel.new
+    assert_equal ["label a", ["label a", "label a"]], seen([plain, plain])
+    with_ivar = Label.new
+    assert_equal [true, "label a", "label a", ["label a", "label a"]], seen([with_ivar, with_ivar])
+  end
+
+  def test_freeze_shares_a_string_load_built
+    interned = -"label a"
+    { Label.new => 4, BinaryLabel.new => 2 }.each do |label, calls|
+      values = []
+      a, b = Marshal.load(Marshal.dump([label, label]), proc { |v| values << v; v }, freeze: true)
+      assert_same a, b
+      assert a.frozen?
+      assert_equal calls, values.size
+    end
+    refute_nil interned
   end
 
   def test_link_to_an_unfinished_object

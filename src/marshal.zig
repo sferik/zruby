@@ -889,17 +889,18 @@ const Loader = struct {
         defer scope.release();
         const v = scope.holdRef(v_arg);
         const idx = self.partial.ptr().delete(v.get());
-        return self.finish(v.get(), idx);
+        return self.finish(v.get(), idx, false);
     }
 
     /// `leave` for an object `_load` or `marshal_load` built. It stays in `partial`, as
-    /// in CRuby: the proc isn't called again for links to it.
+    /// in CRuby: the proc isn't called again for links to it. Instance variables around
+    /// a `_load` object bring it to `leave` instead, and there CRuby does call it again.
     fn leaveUser(self: *Loader, v: Value, partial: bool) Error!Value {
         if (partial or !self.tracksPartial()) return v;
-        return self.finish(v, null);
+        return self.finish(v, self.partial.ptr().get(v), true);
     }
 
-    fn finish(self: *Loader, v_arg: Value, idx: ?Value) Error!Value {
+    fn finish(self: *Loader, v_arg: Value, idx: ?Value, stays_partial: bool) Error!Value {
         const scope = self.rt.newScope();
         defer scope.release();
         const v = scope.holdRef(v_arg);
@@ -907,7 +908,10 @@ const Loader = struct {
             if (v.get().isString() and fstring.isBare(self.rt, v.get())) {
                 v.set(try fstring.intern(self.rt, v.get()));
                 // A link finds the interned String too.
-                if (idx) |i| _ = self.data.ptr().storeInPlace(self.rt.heap, @intCast(i.toInt()), v.get());
+                if (idx) |i| {
+                    _ = self.data.ptr().storeInPlace(self.rt.heap, @intCast(i.toInt()), v.get());
+                    if (stays_partial) try self.partial.ptr().put(self.rt, v.get(), i);
+                }
             } else {
                 try object.freeze(self.rt, v.get());
             }
