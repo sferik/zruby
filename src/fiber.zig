@@ -271,7 +271,7 @@ pub const RFiber = struct {
         return rootFiber(rt, ts);
     }
 
-    fn rootFiber(rt: *Runtime, ts: *ThreadState) Error!Value {
+    pub fn rootFiber(rt: *Runtime, ts: *ThreadState) Error!Value {
         if (ts.root_fiber_obj == Value.absent) {
             const f = try Self.init(rt, rt.cFiber, true, ts.rthread);
             ts.root_fiber_obj = f;

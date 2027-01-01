@@ -66,11 +66,12 @@ class Thread
     t = allocate
     Primitive.send(t, :adopt_group, Thread.current.group)
     Primitive.send(t, :adopt_report_on_exception, @@report_on_exception)
-    spawned = Primitive.rb_thread_spawn(t, block, args, kwargs)
-    raise ThreadError, "can't alloc thread" unless spawned
-    # Fiber storage carries over to the new thread's root fiber.
+    # Fiber storage carries over to the new thread's root fiber before spawn
+    # so preemption cannot run the child before its storage is installed.
     storage = Primitive.send(Fiber.current, :storage_hash)
-    Primitive.send(Primitive.rb_thread_fiber(t), :storage_hash=, {}.merge!(storage)) unless storage.nil?
+    inherited = storage.nil? ? nil : {}.merge!(storage)
+    spawned = Primitive.rb_thread_spawn(t, block, args, kwargs, inherited)
+    raise ThreadError, "can't alloc thread" unless spawned
     t
   end
   private_class_method :__spawn
