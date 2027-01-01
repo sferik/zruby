@@ -393,7 +393,7 @@ pub fn Hash(comptime K: type, comptime V: type, comptime KeyOps: type) type {
                 // live one is how that gets noticed instead of followed.
                 const t = it.hash.table.cast(StHash);
                 if (t.rebuilds_num != it.rebuilds or t.entries_bound != it.bound) {
-                    if (t.num_entries == 0) return null; // cleared, so nothing is left to walk
+                    if (t.entries_bound == 0) return null; // cleared, so nothing is left to walk
                     return error.HashModified;
                 }
                 const es = entries(t);
@@ -1777,7 +1777,7 @@ pub fn primHashEntrySetValue(rt: *Runtime, hash_arg: Value, index: Value, rebuil
     const h = try expectHash(rt, hash_arg);
     if (h.isFrozen()) return rt.raiseFrozen(h);
     const i = try walkState(rt, index);
-    if (try sameEntries(rt, h, rebuilds)) {
+    if (try sameEntries(rt, h, rebuilds) and h.cast(RHash).entryAt(i) != null) {
         try h.cast(RHash).checkValue(rt, val);
         _ = h.cast(RHash).setEntryValueAt(rt, i, val);
     }
@@ -1796,7 +1796,7 @@ pub fn primHashEntryDelete(rt: *Runtime, hash_arg: Value, index: Value, rebuilds
 /// entries, so after one it's an error, unless the Hash was just cleared.
 fn sameEntries(rt: *Runtime, h: Value, rebuilds: Value) Error!bool {
     if (h.cast(RHash).rebuilds() == try walkState(rt, rebuilds)) return true;
-    if (h.cast(RHash).size() == 0) return false;
+    if (h.cast(RHash).entryBound() == 0) return false;
     return RHash.raiseModified(rt);
 }
 

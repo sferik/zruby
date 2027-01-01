@@ -32,6 +32,13 @@ class TestHashChangeInBlock < ZRuby::TestCase
     assert_equal({1 => "a", 3 => "c", 4 => "d"}, h)
   end
 
+  # The new value isn't stored, so it doesn't have to be of the right type.
+  def test_transform_values_of_a_typed_hash_when_the_block_deletes_the_entry
+    h = {a: 1} #: Hash[Symbol, Integer]
+    h.transform_values! { h.delete(:a); "not stored" }
+    assert_equal({}, h)
+  end
+
   def test_block_clears_the_hash
     %i[delete_if reject! keep_if select! each each_key each_value].each do |name|
       [true, false].each do |answer|
@@ -58,10 +65,20 @@ class TestHashChangeInBlock < ZRuby::TestCase
     other = {5 => :e, 6 => :f, 7 => :g, 8 => :h}
     h = hash
     assert_raise(RuntimeError) { h.delete_if { h.replace(other); true } }
+    # CRuby raises before it replaces anything.
     assert [hash, other].include?(h)
     h = hash
     assert_raise(RuntimeError) { h.each { h.replace(other) } }
     assert_equal({5 => :e, 6 => :f, 7 => :g, 8 => :h}, other)
+  end
+
+  def test_block_adds_a_key_and_deletes_everything
+    %i[each delete_if].each do |name|
+      assert_raise(RuntimeError, msg: name.to_s) do
+        h = hash
+        h.send(name) { h[5] = :e; h.keys.each { |k| h.delete(k) }; true }
+      end
+    end
   end
 
   def test_block_freezes_the_hash
