@@ -491,7 +491,7 @@ pub fn primitiveCallWithCref(rt: *Runtime, recv: Value, name: Value, cref: Value
     const r = scope.holdRef(recv);
     const c = scope.holdRef(cref);
     const id = try rt.nameArgToId(name);
-    const mv = rt.findMethodWithCref(r.get(), id, c.get()) orelse return rt.raiseNoMethod(r.get(), id);
+    const mv = rt.findMethodWithCref(r.get(), id, c.get()) orelse return rt.callMissing(.{}, id, r.get(), &.{}, .qnil);
     return rt.dispatchEntryWithBlock(mv, id, r.get(), &.{}, .qnil);
 }
 

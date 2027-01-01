@@ -170,9 +170,21 @@ pub const ExecutionContext = struct {
     /// The exception in flight, or nil.
     errinfo: Value = .qnil,
     skip_backtrace_frame: bool = false,
+    /// The last call that found no method, for the default `method_missing` to describe.
+    miss: Miss = .{},
     trace: trace.State = .{},
 
     pub const CatchTag = struct { tag: Value, fp: usize };
+
+    pub const Miss = struct {
+        kind: enum { undefined, private, protected, name, super } = .undefined,
+        /// Whether the call could have reached a private method.
+        self_call: bool = false,
+
+        fn ofCall(info: CallInfo) Miss {
+            return .{ .kind = if (info.flags.vcall) .name else .undefined, .self_call = info.flags.self_call };
+        }
+    };
 
     pub const handle_cap: u32 = 256;
     /// `pc` until a loop that publishes it runs: a loop that doesn't leaves the last
@@ -2803,6 +2815,7 @@ pub const VM = struct {
     ) RtError!ResolvedCall {
         if (use_mc) {
             if (iseq.methodPolyAt(x.ci).lookupWithMissing(mc_recv_class)) |hit| {
+                if (hit.missing) self.ec.miss = .ofCall(info);
                 return .{ .target = hit.target, .missing = if (hit.missing) info.name else null };
             }
         }
@@ -2811,8 +2824,7 @@ pub const VM = struct {
         var missing: ?SymbolId = null;
         const pre_serial: u64 = if (use_mc) mc_recv_class.cast(RClass).methodSerial() else 0;
         const found_method: ?Value = if (static_target) |m| static: {
-            if (m.isNil()) return self.rt.raiseNoMethod(regs[0], info.name);
-            break :static m;
+            break :static if (m.isNil()) null else m;
         } else if (info.flags.is_super) sup: {
             var running = self.ec.stack[fp + frame_method];
             if (running.isLayout(.block)) running = running.cast(RBlock).home;
@@ -2832,13 +2844,14 @@ pub const VM = struct {
             else
                 null;
             break :sup found orelse mm: {
+                self.ec.miss = .{ .kind = .super, .self_call = true };
                 if (id != .method_missing) {
                     if (self.rt.findMethodMissing(regs[0])) |m| {
                         missing = id;
                         break :mm m;
                     }
                 }
-                return self.rt.raiseNoSuperMethod(regs[0], id);
+                return self.rt.raiseMissing(regs[0], id, .qnil);
             };
         } else if (self.rt.relaxed and isBinOp(x.op)) relaxed: {
             // Only builtins compile to these when relaxed, and they ignore monkey patches.
@@ -2850,8 +2863,9 @@ pub const VM = struct {
         } else self.rt.findMethodWithCref(regs[0], info.name, frame_cref);
         var mv = found_method orelse mm: {
             missing = info.name;
+            self.ec.miss = .ofCall(info);
             break :mm self.rt.findMethodMissing(regs[0]) orelse
-                return if (info.flags.vcall) self.rt.raiseUndefinedName(regs[0], info.name) else self.rt.raiseNoMethod(regs[0], info.name);
+                return self.rt.raiseMissing(regs[0], info.name, .qnil);
         };
 
         // Check visibility before resolving zsuper or checking arity.
@@ -2862,12 +2876,9 @@ pub const VM = struct {
                 .private => {},
                 .protected => if (self.ec.stack[fp + frame_self] != Value.absent and self.rt.isKindOf(self.ec.stack[fp + frame_self], found.owner)) break :hidden,
             }
-            if (self.rt.findMethodMissing(regs[0])) |m| {
-                missing = info.name;
-                mv = m;
-                break :hidden;
-            }
-            return self.rt.raiseHiddenMethod(regs[0], info.name, found.visibility);
+            self.ec.miss = .{ .kind = if (found.visibility == .private) .private else .protected };
+            missing = info.name;
+            mv = self.rt.findMethodMissing(regs[0]) orelse return self.rt.raiseMissing(regs[0], info.name, .qnil);
         }
 
         const cacheable_vis = use_mc and missing == null and (info.flags.self_call or mv.cast(RMethod).visibility == .public);
@@ -3046,9 +3057,10 @@ pub const VM = struct {
                 if (def.kind == .missing) {
                     const missing_id = target.cast(RMethod).name;
                     missing = missing_id;
+                    self.ec.miss = .{};
                     target = self.rt.findMethodMissing(regs[0]) orelse {
                         self.ec.sp = cc.sp;
-                        return self.rt.raiseNoMethod(regs[0], missing_id);
+                        return self.rt.raiseMissing(regs[0], missing_id, .qnil);
                     };
                     def = target.cast(RMethod).body();
                 }
@@ -3086,20 +3098,20 @@ pub const VM = struct {
             cc.shiftForSend();
             const entry = self.rt.findMethodWithCref(regs[0], target_id, frame_cref) orelse mm: {
                 missing = target_id;
+                self.ec.miss = .{ .self_call = !public_only };
                 break :mm self.rt.findMethodMissing(regs[0]) orelse {
                     self.ec.sp = cc.sp;
-                    return self.rt.raiseNoMethod(regs[0], target_id);
+                    return self.rt.raiseMissing(regs[0], target_id, .qnil);
                 };
             };
             var resolved = entry;
-            if (missing == null and public_only and entry.cast(RMethod).visibility != .public) hidden: {
-                if (self.rt.findMethodMissing(regs[0])) |m| {
-                    missing = target_id;
-                    resolved = m;
-                    break :hidden;
-                }
-                self.ec.sp = cc.sp;
-                return self.rt.raiseHiddenMethod(regs[0], target_id, entry.cast(RMethod).visibility);
+            if (missing == null and public_only and entry.cast(RMethod).visibility != .public) {
+                missing = target_id;
+                self.ec.miss = .{ .kind = if (entry.cast(RMethod).visibility == .private) .private else .protected };
+                resolved = self.rt.findMethodMissing(regs[0]) orelse {
+                    self.ec.sp = cc.sp;
+                    return self.rt.raiseMissing(regs[0], target_id, .qnil);
+                };
             }
             target = self.rt.resolveZSuper(self.rt.classOf(regs[0]), resolved) orelse {
                 self.ec.sp = cc.sp;
@@ -3110,6 +3122,15 @@ pub const VM = struct {
 
         if (missing) |name| {
             self.ec.sp = cc.sp;
+            // It would take any number of arguments, and `unshiftMethodMissing` doesn't.
+            if (Runtime.isDefaultMethodMissing(def)) {
+                const iseq = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq);
+                try cc.bindForCallee(fp, info, iseq.callInfoSlice()[x.ci], &target, &def);
+                self.ec.sp = cc.sp;
+                const args = try RArray.init(self.rt, cc.given, self.rt.cArray);
+                for (0..cc.given) |i| args.cast(RArray).push(self.rt, cc.get(i)) catch unreachable;
+                return self.rt.raiseMissing(regs[0], name, args);
+            }
             const scope = self.rt.newScope();
             defer scope.release();
             const held_target = scope.holdRef(target);
@@ -4963,6 +4984,7 @@ pub const VM = struct {
                     target = hit.target;
                     if (hit.missing) {
                         missing_id = info.name;
+                        ec.miss = .ofCall(info);
                     } else {
                         def = target.cast(RMethod).body();
                     }
