@@ -33,9 +33,10 @@ pub fn buildUnhandled(mem: std.mem.Allocator, intervals: []Interval) !UnhandledQ
 
 /// Wimmer Figure 2: the main linear scan loop.
 ///
-/// num_regs = number of allocatable regs
-/// returns the number of spill slots
-pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize) !u64 {
+/// `fixed` holds per-physical-register blocked ranges (indexed by register, with
+/// `assigned == reg`). Entries beyond `num_regs` or with no ranges are ignored.
+/// Returns the number of spill slots allocated.
+pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, fixed: []const Interval, num_regs: usize) !u64 {
     var unhandled = try buildUnhandled(mem, intervals);
     defer unhandled.deinit(mem);
 
@@ -45,14 +46,30 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
     var inactive: std.ArrayList(*Interval) = .empty; // lifetime hole
     defer inactive.deinit(mem);
 
+    var active_fixed: std.ArrayList(*const Interval) = .empty;
+    defer active_fixed.deinit(mem);
+
+    var inactive_fixed: std.ArrayList(*const Interval) = .empty;
+    defer inactive_fixed.deinit(mem);
+
+    const fixed_limit = @min(fixed.len, num_regs);
+    for (fixed[0..fixed_limit], 0..) |*f, r| {
+        if (f.ranges.items.len == 0) continue;
+        std.debug.assert(f.assigned.? == r);
+        try inactive_fixed.append(mem, f);
+    }
+
     // The paper's `freeUntilPos`: one slot per physical register, refilled at
     // every allocation. Allocated once here so Figure 4 stays allocation-free.
     const free_until_pos = try mem.alloc(u64, num_regs);
     defer mem.free(free_until_pos);
 
-    // The paper's `nextUsePos`, same deal for Figure 5.
+    // The paper's `nextUsePos` and `blockPos`, same deal for Figure 5.
     const next_use_pos = try mem.alloc(u64, num_regs);
     defer mem.free(next_use_pos);
+
+    const block_pos = try mem.alloc(u64, num_regs);
+    defer mem.free(block_pos);
 
     // Wimmer reuses stack slots whose lifetimes are disjoint; handing out a
     // fresh one per spill is correct, just wasteful, and slot coloring is its own
@@ -66,6 +83,7 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
         const position = current.start();
 
         // Check for intervals in active that are handled or inactive
+        const prev_inactive_len = inactive.items.len;
         var i = active.items.len;
         while (i > 0) {
             i -= 1;
@@ -85,7 +103,7 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
         }
 
         // Check for intervals in inactive that are handled or active
-        i = inactive.items.len;
+        i = prev_inactive_len;
         while (i > 0) {
             i -= 1;
             const it = inactive.items[i];
@@ -102,6 +120,31 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
             }
         }
 
+        const prev_inactive_fixed_len = inactive_fixed.items.len;
+        i = active_fixed.items.len;
+        while (i > 0) {
+            i -= 1;
+            const it = active_fixed.items[i];
+            if (it.endsBefore(position)) {
+                _ = active_fixed.swapRemove(i);
+            } else if (!it.covers(position)) {
+                _ = active_fixed.swapRemove(i);
+                try inactive_fixed.append(mem, it);
+            }
+        }
+
+        i = prev_inactive_fixed_len;
+        while (i > 0) {
+            i -= 1;
+            const it = inactive_fixed.items[i];
+            if (it.endsBefore(position)) {
+                _ = inactive_fixed.swapRemove(i);
+            } else if (it.covers(position)) {
+                _ = inactive_fixed.swapRemove(i);
+                try active_fixed.append(mem, it);
+            }
+        }
+
         // A value a landing pad reads has to be in memory whatever the pressure
         // is, so it never competes for a register. Before Figure 4, not inside
         // it: this is not a spill decision, it is a location the pad requires.
@@ -114,9 +157,9 @@ pub fn linearScan(mem: std.mem.Allocator, intervals: []Interval, num_regs: usize
         // find a register for current
         // TRYALLOCATEFREEREG
         // If allocation fails, then allocateblockedreg
-        switch (tryAllocateFreeReg(current, active.items, inactive.items, free_until_pos)) {
+        switch (tryAllocateFreeReg(current, active.items, inactive.items, active_fixed.items, inactive_fixed.items, free_until_pos)) {
             .assigned => {}, // success
-            .failed => switch (allocateBlockedReg(current, active.items, inactive.items, next_use_pos)) {
+            .failed => switch (allocateBlockedReg(current, active.items, inactive.items, active_fixed.items, inactive_fixed.items, next_use_pos, block_pos)) {
                 // "assign spill slot to current": every other interval is needed
                 // sooner, so current is the cheapest thing to leave in memory. It
                 // never enters active — the `current.assigned` check below skips
@@ -290,7 +333,14 @@ pub fn computeSaves(mem: std.mem.Allocator, intervals: []Interval, call_sites: [
 }
 
 /// Wimmer Figure 4: allocation without spilling.
-fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: []const *Interval, free_until_pos: []u64) FreeReg {
+fn tryAllocateFreeReg(
+    current: *Interval,
+    active: []const *Interval,
+    inactive: []const *Interval,
+    active_fixed: []const *const Interval,
+    inactive_fixed: []const *const Interval,
+    free_until_pos: []u64,
+) FreeReg {
     std.debug.assert(free_until_pos.len > 0);
 
     // set freeUntilPos of all pregs to maxInt
@@ -303,6 +353,12 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
         free_until_pos[it.assigned.?] = 0;
     }
 
+    for (active_fixed) |it| {
+        const reg = it.assigned.?;
+        std.debug.assert(free_until_pos[reg] == std.math.maxInt(u64));
+        free_until_pos[reg] = 0;
+    }
+
     // for each interval it in inactive intersecting with current
     for (inactive) |it| {
         std.debug.assert(it.state == .inactive);
@@ -310,6 +366,19 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
         const reg = it.assigned.?;
         // Several inactive intervals can share a reg, we want the first busy one.
         free_until_pos[reg] = @min(free_until_pos[reg], pos);
+    }
+
+    const current_end = current.end();
+    for (inactive_fixed) |it| {
+        const reg = it.assigned.?;
+        if (it.nextIntersection(current)) |pos| {
+            free_until_pos[reg] = @min(free_until_pos[reg], pos);
+        } else if (it.nextRangeAtOrAfter(current_end)) |pos| {
+            // Even when `current` finishes before the fixed clobber, record when
+            // the register becomes busy so `minFullReg` prefers packing short
+            // intervals into gaps ahead of clobbers.
+            free_until_pos[reg] = @min(free_until_pos[reg], pos);
+        }
     }
 
     // Paper §5.2: take the hinted register before looking for the widest-open one.
@@ -323,30 +392,26 @@ fn tryAllocateFreeReg(current: *Interval, active: []const *Interval, inactive: [
         }
     }
 
-    // Find reg with highest freeUntilPos.
-    var reg: usize = 0;
-    var best = free_until_pos[0];
-    for (free_until_pos[1..], 1..) |pos, r| {
-        if (pos > best) {
-            best = pos;
-            reg = r;
+    // Pick the register that fits the whole interval with the smallest
+    // `free_until_pos` (Graal's `minFullReg`), keeping unclobbered registers free
+    // for intervals that span a fixed clobber. Strict `<` breaks ties to lower reg.
+    var min_full_reg: ?usize = null;
+    for (free_until_pos, 0..) |pos, r| {
+        if (!current.endsBefore(pos)) continue;
+        if (min_full_reg == null or pos < free_until_pos[min_full_reg.?]) {
+            min_full_reg = r;
         }
     }
 
-    // if freeUntilPos[reg] = 0 then
-    //   no register available without spilling
-    if (best == 0) return .failed;
-
-    // else if current ends before freeUntilPos[reg] then
+    // if current ends before freeUntilPos[reg] then
     //   register available for the whole interval
-    if (current.endsBefore(best)) {
+    if (min_full_reg) |reg| {
         current.assigned = reg;
         return .assigned;
     }
 
     // else register available for the first part of the interval
     //   split current before freeUntilPos[reg]
-    // return .{ .assigned_split_at = best };
     return .failed;
 }
 
@@ -356,19 +421,43 @@ const Blocked = union(enum) {
 };
 
 /// Wimmer Figure 5: allocation with spilling.
-fn allocateBlockedReg(current: *Interval, active: []const *Interval, inactive: []const *Interval, next_use_pos: []u64) Blocked {
+fn allocateBlockedReg(
+    current: *Interval,
+    active: []const *Interval,
+    inactive: []const *Interval,
+    active_fixed: []const *const Interval,
+    inactive_fixed: []const *const Interval,
+    next_use_pos: []u64,
+    block_pos: []u64,
+) Blocked {
     std.debug.assert(next_use_pos.len > 0);
     const position = current.start();
 
-    // set nextUsePos of all pregs to maxInt
+    // set nextUsePos (and blockPos) of all pregs to maxInt
     @memset(next_use_pos, std.math.maxInt(u64));
+    @memset(block_pos, std.math.maxInt(u64));
+
+    // Fixed intervals cannot be evicted.
+    for (active_fixed) |it| {
+        const reg = it.assigned.?;
+        next_use_pos[reg] = 0;
+        block_pos[reg] = 0;
+    }
+
+    for (inactive_fixed) |it| {
+        const pos = it.nextIntersection(current) orelse continue;
+        const reg = it.assigned.?;
+        block_pos[reg] = @min(block_pos[reg], pos);
+        next_use_pos[reg] = @min(next_use_pos[reg], pos);
+    }
 
     // For each interval it in active do
     for (active) |it| {
         std.debug.assert(it.state == .active);
-        std.debug.assert(next_use_pos[it.assigned.?] == std.math.maxInt(u64));
+        const reg = it.assigned.?;
+        std.debug.assert(block_pos[reg] > 0);
         // nextUsePos[it.reg] = next use of it after start of current
-        next_use_pos[it.assigned.?] = it.nextUseAfter(position);
+        next_use_pos[reg] = @min(next_use_pos[reg], it.nextUseAfter(position));
     }
 
     // for each interval it in inactive intersecting with current
@@ -384,15 +473,20 @@ fn allocateBlockedReg(current: *Interval, active: []const *Interval, inactive: [
         next_use_pos[reg] = @min(next_use_pos[reg], it.nextUseAfter(position));
     }
 
-    // Find reg with highest nextUsePos
-    var reg: usize = 0;
-    var best = next_use_pos[0];
-    for (next_use_pos[1..], 1..) |pos, r| {
-        if (pos > best) {
+    // Find reg with highest nextUsePos.
+    // Without interval splitting, `current` can only take a register with no
+    // fixed clobber during its lifetime.
+    var best_reg: ?usize = null;
+    var best: u64 = 0;
+    for (next_use_pos, 0..) |pos, r| {
+        if (!current.endsBefore(block_pos[r])) continue;
+        if (best_reg == null or pos > best) {
+            best_reg = r;
             best = pos;
-            reg = r;
         }
     }
+
+    const reg = best_reg orelse return .spill_current;
 
     // if first usage of current is after nextUsePos[reg] then
     if ((current.firstUse() orelse std.math.maxInt(u64)) > best) {
@@ -406,10 +500,9 @@ fn allocateBlockedReg(current: *Interval, active: []const *Interval, inactive: [
         return .{ .spill_blockers = reg };
     }
 
-    // Still to come, after both arms above: Figure 5 closes with
+    // Still to come once interval splitting lands: Figure 5 closes with
     //   if current intersects with the fixed interval for reg then
     //       split current before this intersection
-    // which needs fixed (precolored) intervals, which ZRuby has none of yet.
 }
 
 const testing = std.testing;
@@ -563,9 +656,17 @@ test "unhandled keeps order when a split child is pushed mid-scan" {
 /// The one property the whole allocator exists to guarantee: two intervals that
 /// are ever live at the same position never hold the same register. Intervals
 /// sharing a register across each other's lifetime holes are fine, and expected.
-fn expectNoConflicts(intervals: []Interval) !void {
+fn expectNoConflicts(intervals: []Interval, fixed: []const Interval) !void {
     for (intervals, 0..) |*a, i| {
         const a_reg = a.assigned orelse continue;
+        if (a_reg < fixed.len) {
+            if (a.nextIntersection(&fixed[a_reg])) |pos| {
+                std.debug.print("v{d} conflicts with fixed r{d} at {d}\n", .{
+                    a.instruction_id, a_reg, pos,
+                });
+                return error.RegisterConflict;
+            }
+        }
         for (intervals[i + 1 ..]) |*b| {
             const b_reg = b.assigned orelse continue;
             if (a_reg != b_reg) continue;
@@ -579,6 +680,19 @@ fn expectNoConflicts(intervals: []Interval) !void {
     }
 }
 
+fn fixedFixture(mem: std.mem.Allocator, num_regs: usize, specs: []const Spec) ![]Interval {
+    const fixed = try mem.alloc(Interval, num_regs);
+    errdefer freeFixture(mem, fixed);
+    for (fixed, 0..) |*iv, r| {
+        iv.* = Interval.empty(r);
+        iv.assigned = r;
+    }
+    for (specs) |spec| {
+        try fixed[spec.id].ranges.appendSlice(mem, spec.ranges);
+    }
+    return fixed;
+}
+
 test "linearScan assigns a register to every interval when pressure fits" {
     const mem = testing.allocator;
     const intervals = try fixture(mem, &wimmer_specs);
@@ -586,7 +700,7 @@ test "linearScan assigns a register to every interval when pressure fits" {
 
     // Three is the peak pressure: {a,acc,n} at 26, {a,n,acc_next} at 42,
     // {a,acc_next,n_next} at 46, {a,acc,n_next} at 50.
-    const spills = try linearScan(mem, intervals, 3);
+    const spills = try linearScan(mem, intervals, &.{}, 3);
 
     for (intervals) |*iv| {
         if (iv.ranges.items.len == 0) {
@@ -599,7 +713,7 @@ test "linearScan assigns a register to every interval when pressure fits" {
         try testing.expectEqual(null, iv.spill_slot);
     }
     try testing.expectEqual(0, spills);
-    try expectNoConflicts(intervals);
+    try expectNoConflicts(intervals, &.{});
 }
 
 test "linearScan packs into the peak live count, not into num_regs" {
@@ -610,7 +724,7 @@ test "linearScan packs into the peak live count, not into num_regs" {
     // Far more registers than the fixture can use, so nothing spills and the only
     // question left is how *many* get touched. That number matters even though the
     // register count is fixed: it is how many registers a prologue has to preserve.
-    const spills = try linearScan(mem, intervals, 16);
+    const spills = try linearScan(mem, intervals, &.{}, 16);
     // Nothing spills at 16 registers, so no slots are handed out.
     try testing.expectEqual(0, spills);
 
@@ -621,8 +735,7 @@ test "linearScan packs into the peak live count, not into num_regs" {
     }
 
     // Peak pressure is 3 ({a,acc,n} at 26), and allocation comes out exactly that
-    // wide rather than sprawling across the 16 on offer. This is what the strict
-    // `>` in tryAllocateFreeReg's argmax buys — see the comment there.
+    // wide rather than sprawling across the 16 on offer.
     try testing.expectEqual(3, width);
 }
 
@@ -632,7 +745,7 @@ test "linearScan spills the blocker whose next use is furthest away" {
     defer freeFixture(mem, intervals);
 
     // One register short of the peak, so Figure 5 has to run.
-    const spills = try linearScan(mem, intervals, 2);
+    const spills = try linearScan(mem, intervals, &.{}, 2);
 
     const a = &intervals[2]; // v10 [18,52), read at 18 and 52
 
@@ -652,7 +765,7 @@ test "linearScan spills the blocker whose next use is furthest away" {
     // The returned count matches the spilled intervals found by scanning.
     try testing.expectEqual(spilled, spills);
 
-    try expectNoConflicts(intervals);
+    try expectNoConflicts(intervals, &.{});
 }
 
 test "linearScan evicts an inactive blocker that overlaps current" {
@@ -669,7 +782,7 @@ test "linearScan evicts an inactive blocker that overlaps current" {
     });
     defer freeFixture(mem, intervals);
 
-    const spills = try linearScan(mem, intervals, 2);
+    const spills = try linearScan(mem, intervals, &.{}, 2);
 
     const a = &intervals[0];
     const hole = &intervals[1];
@@ -688,7 +801,7 @@ test "linearScan evicts an inactive blocker that overlaps current" {
     // Only the evicted blocker `hole` spills.
     try testing.expectEqual(1, spills);
 
-    try expectNoConflicts(intervals);
+    try expectNoConflicts(intervals, &.{});
 }
 
 test "linearScan spills current when every blocker is needed sooner" {
@@ -703,7 +816,7 @@ test "linearScan spills current when every blocker is needed sooner" {
     });
     defer freeFixture(mem, intervals);
 
-    const spills = try linearScan(mem, intervals, 1);
+    const spills = try linearScan(mem, intervals, &.{}, 1);
 
     const x = &intervals[0];
     const y = &intervals[1];
@@ -717,6 +830,85 @@ test "linearScan spills current when every blocker is needed sooner" {
 
     // Only `y` spills.
     try testing.expectEqual(1, spills);
+}
+
+test "linearScan steers intervals around fixed clobbers and packs short ones ahead of them" {
+    const mem = testing.allocator;
+    // r0 and r1 are clobbered at [20, 21) (a 2-arg leaf call).
+    // `long` spans the clobber (even with a hint for r0) and must take r2.
+    // `short` finishes before 20 and should pack into r0 (`minFullReg`) rather
+    // than consuming an unclobbered register like r3.
+    const fixed = try fixedFixture(mem, 4, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 20, .to = 21 }} },
+        .{ .id = 1, .ranges = &.{.{ .from = 20, .to = 21 }} },
+    });
+    defer freeFixture(mem, fixed);
+
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 30 }}, .uses = &.{ 4, 28 } },
+        .{ .id = 2, .ranges = &.{.{ .from = 6, .to = 14 }}, .uses = &.{ 6, 12 } },
+        .{ .id = 3, .ranges = &.{ .{ .from = 8, .to = 16 }, .{ .from = 24, .to = 30 } }, .uses = &.{ 8, 28 } },
+    });
+    defer freeFixture(mem, intervals);
+    intervals[0].hint = 0;
+
+    const spills = try linearScan(mem, intervals, fixed, 4);
+
+    try testing.expectEqual(0, spills);
+    try testing.expectEqual(2, intervals[0].assigned);
+    // `short` packs into r0 (free until 20) instead of burning r3.
+    try testing.expectEqual(0, intervals[1].assigned);
+    // `hole` has a lifetime hole across [20, 21), so it can share r1 with the clobber.
+    try testing.expectEqual(1, intervals[2].assigned);
+    try expectNoConflicts(intervals, fixed);
+}
+
+test "linearScan excludes active fixed intervals and never evicts fixed blockers" {
+    const mem = testing.allocator;
+    // Two registers. r0 has a fixed clobber at [10, 11) and [20, 21).
+    // `a` starts at 10 while r0 is active-fixed, so it takes r1.
+    // `b` starts at 12 and spans [20, 21) on r0 while `a` holds r1 (next use 30).
+    // `b` (first use 12) cannot take r0 (fixed clobber at 20), so it evicts `a`
+    // from r1 instead of trying to evict fixed r0.
+    const fixed = try fixedFixture(mem, 2, &.{
+        .{ .id = 0, .ranges = &.{ .{ .from = 10, .to = 11 }, .{ .from = 20, .to = 21 } } },
+    });
+    defer freeFixture(mem, fixed);
+
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 10, .to = 40 }}, .uses = &.{ 10, 30 } },
+        .{ .id = 2, .ranges = &.{.{ .from = 12, .to = 26 }}, .uses = &.{ 12, 24 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    const spills = try linearScan(mem, intervals, fixed, 2);
+
+    try testing.expectEqual(1, spills);
+    try testing.expectEqual(null, intervals[0].assigned);
+    try testing.expectEqual(0, intervals[0].spill_slot);
+    try testing.expectEqual(1, intervals[1].assigned);
+    try expectNoConflicts(intervals, fixed);
+}
+
+test "linearScan spills current when every register has a fixed clobber in its range" {
+    const mem = testing.allocator;
+    const fixed = try fixedFixture(mem, 2, &.{
+        .{ .id = 0, .ranges = &.{.{ .from = 14, .to = 15 }} },
+        .{ .id = 1, .ranges = &.{.{ .from = 14, .to = 15 }} },
+    });
+    defer freeFixture(mem, fixed);
+
+    const intervals = try fixture(mem, &.{
+        .{ .id = 1, .ranges = &.{.{ .from = 4, .to = 20 }}, .uses = &.{ 4, 18 } },
+    });
+    defer freeFixture(mem, intervals);
+
+    const spills = try linearScan(mem, intervals, fixed, 2);
+
+    try testing.expectEqual(1, spills);
+    try testing.expectEqual(null, intervals[0].assigned);
+    try testing.expectEqual(0, intervals[0].spill_slot);
+    try expectNoConflicts(intervals, fixed);
 }
 
 test "computeSaves keeps the values live across a call, dropping the dying arg and result" {
@@ -734,7 +926,7 @@ test "computeSaves keeps the values live across a call, dropping the dying arg a
     });
     defer freeFixture(mem, intervals);
 
-    _ = try linearScan(mem, intervals, 8);
+    _ = try linearScan(mem, intervals, &.{}, 8);
     const saves = try computeSaves(mem, intervals, &.{.{ .pos = 4, .clobbers = all_regs, .def = 4 }});
     defer saves.deinit(mem);
 
@@ -757,7 +949,7 @@ test "computeSaves drops a value spilled across the call" {
     });
     defer freeFixture(mem, intervals);
 
-    _ = try linearScan(mem, intervals, 1);
+    _ = try linearScan(mem, intervals, &.{}, 1);
     const saves = try computeSaves(mem, intervals, &.{.{ .pos = 6, .clobbers = all_regs }});
     defer saves.deinit(mem);
 
@@ -783,7 +975,7 @@ test "computeSaves drops a value in a lifetime hole across the call" {
     });
     defer freeFixture(mem, intervals);
 
-    _ = try linearScan(mem, intervals, 8);
+    _ = try linearScan(mem, intervals, &.{}, 8);
     const saves = try computeSaves(mem, intervals, &.{.{ .pos = 8, .clobbers = all_regs }});
     defer saves.deinit(mem);
 
@@ -801,7 +993,7 @@ test "computeSaves saves only what a leaf call clobbers" {
     });
     defer freeFixture(mem, intervals);
 
-    _ = try linearScan(mem, intervals, 8);
+    _ = try linearScan(mem, intervals, &.{}, 8);
     const clobbered = maskOf(&.{intervals[1].assigned.?});
     const saves = try computeSaves(mem, intervals, &.{.{ .pos = 6, .clobbers = clobbered }});
     defer saves.deinit(mem);

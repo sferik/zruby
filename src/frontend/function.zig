@@ -77,6 +77,18 @@ pub const Interval = struct {
         return self.ranges.items[self.ranges.items.len - 1].to <= position;
     }
 
+    pub fn end(self: *const Interval) u64 {
+        std.debug.assert(self.ranges.items.len > 0);
+        return self.ranges.items[self.ranges.items.len - 1].to;
+    }
+
+    pub fn nextRangeAtOrAfter(self: *const Interval, position: u64) ?u64 {
+        for (self.ranges.items) |r| {
+            if (r.from >= position) return r.from;
+        }
+        return null;
+    }
+
     pub fn covers(self: *const Interval, position: u64) bool {
         for (self.ranges.items) |r| {
             if (position < r.from) return false;

@@ -795,11 +795,14 @@ pub const VLirFunction = struct {
 
     pub const Intervals = struct {
         intervals: []Interval,
+        fixed: []Interval,
         call_sites: []const regalloc.CallSite,
 
         pub fn deinit(self: *Intervals, mem: std.mem.Allocator) void {
             for (self.intervals) |*iv| iv.deinit(mem);
             mem.free(self.intervals);
+            for (self.fixed) |*iv| iv.deinit(mem);
+            mem.free(self.fixed);
             mem.free(self.call_sites);
         }
     };
@@ -1033,12 +1036,23 @@ pub const VLirFunction = struct {
         mem: std.mem.Allocator,
         liveness: *const Liveness,
     ) !Intervals {
+        // Allocate an interval for each vreg
         const intervals = try mem.alloc(Interval, self.vreg_count);
         errdefer {
             for (intervals) |*iv| iv.deinit(mem);
             mem.free(intervals);
         }
         for (intervals, 0..) |*iv, i| iv.* = Interval.empty(i);
+
+        const fixed = try mem.alloc(Interval, num_regs);
+        errdefer {
+            for (fixed) |*iv| iv.deinit(mem);
+            mem.free(fixed);
+        }
+        for (fixed, 0..) |*iv, r| {
+            iv.* = Interval.empty(r);
+            iv.assigned = r;
+        }
 
         // Unwinding restores no registers, so values live into a catch handler must spill.
         for (liveness.blocks, liveness.is_handler) |bl, is_h| {
@@ -1089,6 +1103,13 @@ pub const VLirFunction = struct {
                     const def: ?ir.InstructionId = if (ops.write) |w| (if (w == .vreg) w.vreg else null) else null;
                     try call_sites.append(mem, .{ .pos = op_id, .clobbers = clobbers, .def = def });
                 }
+                // Add blocked regs at calls
+                var fixed_mask = fixedClobbers(insn);
+                while (fixed_mask != 0) {
+                    const r: usize = @ctz(fixed_mask);
+                    fixed_mask &= fixed_mask - 1;
+                    if (r < num_regs) try fixed[r].addRange(mem, op_id, op_id + 1);
+                }
                 if (ops.write) |loc| {
                     if (loc == .vreg) {
                         const iv = &intervals[loc.vreg];
@@ -1112,9 +1133,13 @@ pub const VLirFunction = struct {
             std.mem.reverse(Interval.Range, iv.ranges.items);
             std.mem.reverse(Interval.UsePos, iv.uses.items);
         }
+        for (fixed) |*iv| {
+            std.mem.reverse(Interval.Range, iv.ranges.items);
+        }
 
         return .{
             .intervals = intervals,
+            .fixed = fixed,
             .call_sites = try call_sites.toOwnedSlice(mem),
         };
     }
@@ -1827,7 +1852,7 @@ pub fn compileWithRegs(mem: std.mem.Allocator, func: *Function, regs: usize) !Co
     const vlir = try VLirFunction.fromHir(a, func);
     const liveness = try vlir.analyze(a);
     const built = try vlir.buildIntervals(a, &liveness);
-    const spills = try regalloc.linearScan(a, built.intervals, regs);
+    const spills = try regalloc.linearScan(a, built.intervals, built.fixed, regs);
     try liveness.verifyHandlerLiveIn(built.intervals);
     const save_sets = try regalloc.computeSaves(a, built.intervals, built.call_sites);
 
@@ -1862,6 +1887,18 @@ const BlockLiveness = struct {
 
 fn insnClobbers(insn: VLirInsn) regalloc.RegSet {
     if (insn.reenters()) return regalloc.all_regs;
+    return switch (insn) {
+        .invokebuiltin => |x| argWindow(x.argc),
+        .gather_rest => |x| regRange(@intCast(x.first), @intCast(max_args - x.first)),
+        else => 0,
+    };
+}
+
+/// Registers blocked via fixed intervals: non-reentering instructions only
+/// overwrite a small window, so steering live values out of that window avoids
+/// saving or spilling them altogether.
+fn fixedClobbers(insn: VLirInsn) regalloc.RegSet {
+    if (insn.reenters()) return 0;
     return switch (insn) {
         .invokebuiltin => |x| argWindow(x.argc),
         .gather_rest => |x| regRange(@intCast(x.first), @intCast(max_args - x.first)),
@@ -4525,9 +4562,12 @@ fn builtinSaves(code: []const u8) !struct { saved: u16, x: Reg } {
 }
 
 test "compile saves only the argument window around a leaf primitive" {
+    // Even when `x` is defined first (and would otherwise take r0), fixed
+    // intervals on the leaf primitive's argument window steer `x` out of r0 so
+    // nothing needs saving.
     const leaf = try builtinSaves(
-        \\ y = 2
         \\ x = 1
+        \\ y = 2
         \\ Primitive.rb_class_superclass(y)
         \\ puts x
     );
@@ -4619,7 +4659,7 @@ test "entryCopies moves a parameter that did not get its argument register" {
     defer built.deinit(allocator);
     // Clear the calling-convention hint so `c` takes r0 instead of r3.
     for (built.intervals) |*iv| iv.hint = null;
-    const spills = try regalloc.linearScan(allocator, built.intervals, num_regs);
+    const spills = try regalloc.linearScan(allocator, built.intervals, built.fixed, num_regs);
     try std.testing.expectEqual(0, spills);
 
     const compiled = try vlir.rewrite(allocator, cfg, built.intervals, spills, regalloc.SaveSets.empty);

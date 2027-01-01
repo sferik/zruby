@@ -65,7 +65,7 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
     const intervals = built.intervals;
 
     // The spill-slot count comes straight back from the scan.
-    const slots = try regalloc.linearScan(mem, intervals, num_regs);
+    const slots = try regalloc.linearScan(mem, intervals, built.fixed, num_regs);
 
     // Registers actually touched, which is what a prologue would have to preserve.
     // A number a function's metadata would carry.
@@ -73,8 +73,20 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
     for (intervals) |iv| {
         if (iv.assigned) |reg| width = @max(width, reg + 1);
     }
+    for (built.fixed[0..@min(built.fixed.len, num_regs)], 0..) |iv, r| {
+        if (iv.ranges.items.len > 0) width = @max(width, r + 1);
+    }
 
     try w.print("allocation: {d} of {d} registers used, {d} spill slot(s)\n\n", .{ width, num_regs, slots });
+
+    for (built.fixed[0..@min(built.fixed.len, num_regs)], 0..) |iv, r| {
+        if (iv.ranges.items.len == 0) continue;
+        try w.print("  fixed r{d}", .{r});
+        for (iv.ranges.items, 0..) |rg, k| {
+            try w.print("{s} {{{d}, {d}}}", .{ if (k == 0) "  " else ",", rg.from, rg.to });
+        }
+        try w.print("\n", .{});
+    }
 
     for (intervals) |iv| {
         if (iv.ranges.items.len == 0) continue;
@@ -139,17 +151,23 @@ fn printOne(cfg: *Function, mem: std.mem.Allocator, num_regs: usize, w: *std.Io.
             // consecutive rows, and anything printing `!` is a real conflict rather
             // than an off-by-one at a boundary.
             var occupant: ?u64 = null;
+            var fixed_busy = false;
             var collision = false;
+            if (r < built.fixed.len and built.fixed[r].covers(row.pos)) {
+                fixed_busy = true;
+            }
             for (intervals) |*iv| {
                 if (iv.assigned != r) continue;
                 if (!iv.covers(row.pos)) continue;
-                if (occupant != null) collision = true;
+                if (occupant != null or fixed_busy) collision = true;
                 occupant = iv.instruction_id;
             }
 
             var buf: [24]u8 = undefined;
             const cell: []const u8 = if (collision)
                 "!"
+            else if (fixed_busy)
+                "X"
             else if (occupant) |id|
                 std.fmt.bufPrint(&buf, "{d}", .{id}) catch unreachable
             else
