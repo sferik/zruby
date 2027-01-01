@@ -52,8 +52,9 @@ class TestMarshalDump < ZRuby::TestCase
     assert_undumpable "can't dump MatchData", "a".match(/a/)
     assert_undumpable "can't dump hash with default proc", Hash.new { 1 }
     assert_undumpable "can't dump hash with default proc", [Table.new { 1 }]
-    mod = Module.new
-    assert_undumpable "can't dump anonymous class #{mod.inspect}", Object.new.extend(mod)
+    # Not compared with the module's own `inspect`: the GC can move it in between.
+    error = assert_raise(TypeError) { Marshal.dump(Object.new.extend(Module.new)) }
+    assert_match(/\Acan't dump anonymous class #<Module:0x\h+>\z/, error.message)
   end
 
   # Each of these would load as an object its own class didn't set up.
