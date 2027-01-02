@@ -22,6 +22,9 @@ pub const Reg = u16;
 pub const Slot = u16;
 
 pub const num_regs: Reg = 16;
+pub const first_callee_saved: Reg = 8;
+pub const caller_saved_mask: regalloc.RegSet = (@as(regalloc.RegSet, 1) << first_callee_saved) - 1;
+pub const callee_saved_mask: regalloc.RegSet = ((@as(regalloc.RegSet, 1) << num_regs) - 1) & ~caller_saved_mask;
 pub const reload_a: Reg = num_regs;
 pub const reload_b: Reg = num_regs + 1;
 pub const reload_c: Reg = num_regs + 2;
@@ -57,7 +60,9 @@ pub fn arg(index: u8) Reg {
 }
 
 comptime {
-    std.debug.assert(max_args <= num_regs);
+    std.debug.assert(max_args <= first_callee_saved);
+    std.debug.assert(first_callee_saved <= num_regs);
+    std.debug.assert(ret < first_callee_saved);
 }
 
 pub const Target = u32;
@@ -66,7 +71,11 @@ pub const unresolved: Target = std.math.maxInt(Target);
 
 pub const Frame = struct {
     slots: Slot,
-    preserved: []const Reg,
+    preserved: u16 = 0,
+
+    pub fn isEmpty(self: Frame) bool {
+        return self.slots == 0 and self.preserved == 0;
+    }
 };
 
 pub const Location = union(enum) {
@@ -737,7 +746,7 @@ pub fn LirInsnOf(comptime R: type) type {
         }
 
         pub fn clobbered(self: Self) regalloc.RegSet {
-            if (self.reenters()) return regalloc.all_regs;
+            if (self.reenters()) return caller_saved_mask;
             return switch (self) {
                 .invokebuiltin => |x| argWindow(x.argc),
                 else => 0,
@@ -1256,13 +1265,18 @@ pub const VLirFunction = struct {
         spill_slots: u64,
         save_sets: regalloc.SaveSets,
     ) !Compiled {
+        var preserved: u16 = 0;
         for (intervals) |*iv| {
             if (iv.split_children.items.len > 0) {
                 for (iv.split_children.items) |c| {
-                    if (c.assigned) |reg| std.debug.assert(reg < num_regs);
+                    if (c.assigned) |reg| {
+                        std.debug.assert(reg < num_regs);
+                        if (reg >= first_callee_saved) preserved |= @as(u16, 1) << @intCast(reg);
+                    }
                 }
             } else if (iv.assigned) |reg| {
                 std.debug.assert(reg < num_regs);
+                if (reg >= first_callee_saved) preserved |= @as(u16, 1) << @intCast(reg);
             }
         }
 
@@ -1274,7 +1288,7 @@ pub const VLirFunction = struct {
         const frame: Frame = .{
             .slots = std.math.cast(Slot, @as(u64, self.env_base) + spill_slots) orelse
                 return error.FrameTooLarge,
-            .preserved = &.{},
+            .preserved = preserved,
         };
 
         var scratch = std.heap.ArenaAllocator.init(mem);
@@ -1300,13 +1314,26 @@ pub const VLirFunction = struct {
             }
         }.less);
 
-        // Wimmer §3.3 / Graal `resolveDataFlow`: resolve home mismatches across CFG edges.
+        // Wimmer §3.3 / Graal `resolveDataFlow`: resolve home mismatches across CFG edges,
+        // and clear callee-saved registers that die across a branch so dead heap values
+        // are not pinned in `ec.regs`.
         const block_entry_moves = try sa.alloc([]const Move, self.blocks.len);
         @memset(block_entry_moves, &.{});
         const block_exit_moves = try sa.alloc([]const Move, self.blocks.len);
         @memset(block_exit_moves, &.{});
-        const EdgeStub = struct { pred: u32, succ: u32, moves: []const Move };
+        const block_entry_clears = try sa.alloc(u16, self.blocks.len);
+        @memset(block_entry_clears, 0);
+        const block_exit_clears = try sa.alloc(u16, self.blocks.len);
+        @memset(block_exit_clears, 0);
+        const EdgeStub = struct { pred: u32, succ: u32, moves: []const Move, clears: u16 };
         var edge_stubs: std.ArrayList(EdgeStub) = .empty;
+
+        if (preserved != 0) {
+            for (self.blocks, liveness.is_handler) |b, is_h| {
+                // Landing pad live-ins are `must_spill`, so no callee-saved reg is live on entry.
+                if (is_h) block_entry_clears[b.id] = preserved;
+            }
+        }
 
         for (self.blocks) |*pred| {
             if (pred.catch_handler) |h| {
@@ -1322,25 +1349,57 @@ pub const VLirFunction = struct {
             const pred_is_jump = pred.insns.items.len > 0 and
                 pred.insns.items[pred.insns.items.len - 1] == .jump;
 
+            var pred_live_callee: u16 = 0;
+            if (preserved != 0 and pred.succs.items.len > 0) {
+                for (pred.succs.items) |sid| {
+                    var lit = liveness.blocks[sid].live_in.iterator(.{});
+                    while (lit.next()) |v| {
+                        const h = layout.homeOf(.{ .vreg = @intCast(v) }, pred.to - 1, .def);
+                        if (h == .reg and h.reg >= first_callee_saved and h.reg < num_regs) {
+                            pred_live_callee |= @as(u16, 1) << @intCast(h.reg);
+                        }
+                    }
+                }
+                if (pred.insns.items.len > 0) {
+                    const term_idx = pred.insns.items.len - 1;
+                    const term = pred.insns.items[term_idx];
+                    const term_pos = pred.from + 2 + @as(u64, term_idx) * 2;
+                    for (term.operands().reads()) |loc| {
+                        if (loc != .vreg) continue;
+                        const h = layout.homeOf(loc, term_pos, .use);
+                        if (h == .reg and h.reg >= first_callee_saved and h.reg < num_regs) {
+                            pred_live_callee |= @as(u16, 1) << @intCast(h.reg);
+                        }
+                    }
+                }
+            }
+
             for (pred.succs.items) |succ_id| {
                 const succ = &self.blocks[succ_id];
                 var moves: std.ArrayList(Move) = .empty;
+                var succ_live_callee: u16 = 0;
                 var vit = liveness.blocks[succ_id].live_in.iterator(.{});
                 while (vit.next()) |v| {
                     const from_h = layout.homeOf(.{ .vreg = @intCast(v) }, pred.to - 1, .def);
                     const to_h = layout.homeOf(.{ .vreg = @intCast(v) }, succ.from, .def);
+                    if (to_h == .reg and to_h.reg >= first_callee_saved and to_h.reg < num_regs) {
+                        succ_live_callee |= @as(u16, 1) << @intCast(to_h.reg);
+                    }
                     try appendMove(sa, &moves, from_h, to_h);
                 }
-                if (moves.items.len == 0) continue;
+                const clears = pred_live_callee & ~succ_live_callee;
+                if (moves.items.len == 0 and clears == 0) continue;
 
                 if (pred_is_jump) {
                     std.debug.assert(block_exit_moves[pred.id].len == 0);
                     block_exit_moves[pred.id] = moves.items;
+                    block_exit_clears[pred.id] = clears;
                 } else if (succ.preds.items.len == 1 and !succ.entry and !liveness.is_handler[succ_id]) {
                     std.debug.assert(block_entry_moves[succ_id].len == 0);
                     block_entry_moves[succ_id] = moves.items;
+                    block_entry_clears[succ_id] |= clears;
                 } else {
-                    try edge_stubs.append(sa, .{ .pred = pred.id, .succ = succ_id, .moves = moves.items });
+                    try edge_stubs.append(sa, .{ .pred = pred.id, .succ = succ_id, .moves = moves.items, .clears = clears });
                 }
             }
         }
@@ -1364,7 +1423,15 @@ pub const VLirFunction = struct {
         var stub_cursor: usize = 0;
         for (self.blocks) |*b| {
             positions.items[b.id] = @intCast(out.currentPosition());
-            const term_pc = try out.emitBlock(mem, b, intervals, block_entry_moves[b.id], block_exit_moves[b.id]);
+            const term_pc = try out.emitBlock(
+                mem,
+                b,
+                intervals,
+                block_entry_moves[b.id],
+                block_entry_clears[b.id],
+                block_exit_moves[b.id],
+                block_exit_clears[b.id],
+            );
             std.debug.assert(out.split_cursor == out.split_moves.len or out.split_moves[out.split_cursor].pos >= b.to);
 
             while (stub_cursor < edge_stubs.items.len and edge_stubs.items[stub_cursor].pred == b.id) : (stub_cursor += 1) {
@@ -1373,6 +1440,7 @@ pub const VLirFunction = struct {
                 try positions.append(mem, @intCast(out.currentPosition()));
                 out.cur_origin = if (b.origins.items.len > 0) b.origins.items[b.origins.items.len - 1] else .none;
                 try out.emitParallel(mem, stub.moves);
+                try out.emitClearMask(mem, stub.clears);
                 try out.appendOp(mem, .{}, .{ .jump = .{ .target = stub.succ } });
 
                 switch (out.insns.items[term_pc.?]) {
@@ -2089,7 +2157,7 @@ const BlockLiveness = struct {
 };
 
 fn insnClobbers(insn: VLirInsn) regalloc.RegSet {
-    if (insn.reenters()) return regalloc.all_regs;
+    if (insn.reenters()) return caller_saved_mask;
     return switch (insn) {
         .invokebuiltin => |x| argWindow(x.argc),
         .gather_rest => |x| regRange(@intCast(x.first), @intCast(max_args - x.first)),
@@ -2097,16 +2165,25 @@ fn insnClobbers(insn: VLirInsn) regalloc.RegSet {
     };
 }
 
-/// Registers blocked via fixed intervals: non-reentering instructions only
-/// overwrite a small window, so steering live values out of that window avoids
-/// saving or spilling them altogether. Reentering calls stay unblocked here
-/// because `pushregs` + fused `call.saved` beats spilling across calls in the
-/// VM interpreter; a native JIT backend using `regalloc.linearScan` should
-/// instead add caller-saved registers to `fixed` at call sites.
+/// Registers blocked via fixed intervals: caller-saved registers at real calls
+/// steer cross-call values into callee-saved registers (r8..r15) and short
+/// intervals into caller-saved registers (r0..r7) via Wimmer §3.1 / Graal's
+/// `minFullReg`. Speculative fast-path ops (`binop`, `cget`, `cset`, `isa`) stay
+/// unblocked so leaf-like methods avoid touching callee-saved registers on their
+/// fast paths, falling back to `saved` only when a slow-path call runs.
 fn fixedClobbers(insn: VLirInsn) regalloc.RegSet {
-    if (insn.reenters()) return 0;
     return switch (insn) {
-        .invokebuiltin => |x| argWindow(x.argc),
+        .call,
+        .invokeblock,
+        .hget,
+        .defclass,
+        .defsclass,
+        .defmodule,
+        .defmethod,
+        .defsmethod,
+        .alias,
+        => caller_saved_mask,
+        .invokebuiltin => |x| if (primitive.all_table[x.index].reenters) caller_saved_mask else argWindow(x.argc),
         .gather_rest => |x| regRange(@intCast(x.first), @intCast(max_args - x.first)),
         else => 0,
     };
@@ -2267,6 +2344,7 @@ const SymbolicIr = union(enum) {
     spill,
     reload,
     move,
+    clear,
     op: Op,
 };
 
@@ -2282,6 +2360,7 @@ const LirAssembler = struct {
     save_sets: regalloc.SaveSets,
     split_moves: []const SplitMove,
     split_cursor: usize = 0,
+    pending_clears: u16 = 0,
 
     pub fn init(
         layout: Layout,
@@ -2350,6 +2429,89 @@ const LirAssembler = struct {
         return try self.insns.append(mem, insn);
     }
 
+    fn appendClear(self: *LirAssembler, mem: std.mem.Allocator, r: Reg) !void {
+        if (check) try self.symbols.append(mem, .clear);
+        try self.origins.append(mem, self.cur_origin);
+        return try self.insns.append(mem, .{ .ldrimm = .{ .dst = r, .val = .{ .imm = .qnil } } });
+    }
+
+    fn emitClearMask(self: *LirAssembler, mem: std.mem.Allocator, mask: u16) !void {
+        var m = mask;
+        while (m != 0) : (m &= m - 1) {
+            try self.appendClear(mem, @intCast(@ctz(m)));
+        }
+    }
+
+    fn flushPendingClears(self: *LirAssembler, mem: std.mem.Allocator) !void {
+        if (self.pending_clears == 0) return;
+        const m = self.pending_clears;
+        self.pending_clears = 0;
+        try self.emitClearMask(mem, m);
+    }
+
+    fn markWritten(self: *LirAssembler, r: Reg) void {
+        if (r < num_regs) self.pending_clears &= ~(@as(u16, 1) << @intCast(r));
+    }
+
+    fn mayAllocate(insn: VLirInsn) bool {
+        return switch (insn) {
+            .mov,
+            .ldrslot,
+            .strslot,
+            .ldrarg,
+            .pushregs,
+            .popregs,
+            .pushframe,
+            .popframe,
+            .pusharg,
+            .pushcount,
+            .dropargs,
+            .ldrcref,
+            .ldrself,
+            .ldrfrozencore,
+            .ldrrootcbase,
+            .ldrblock,
+            .ldrep,
+            .ldrlocal,
+            .strlocal,
+            .ldrexc,
+            .strexc,
+            .ldrcbase,
+            .ldrlayout,
+            .paramgiven,
+            .tst,
+            .not,
+            .eql,
+            .fixsign,
+            .alen,
+            .ldrealcls,
+            .checkblock,
+            .ldrblockself,
+            .ldrboundtype,
+            .ldrselfboundtype,
+            .jump,
+            .brif,
+            .leave,
+            .throw,
+            => false,
+            .ldrimm => |x| x.val != .imm,
+            else => true,
+        };
+    }
+
+    fn deadCalleeSavedAt(self: *const LirAssembler, loc: Location, op_id: u64) u16 {
+        if (self.frame.preserved == 0 or loc != .vreg) return 0;
+        const piece = self.layout.intervals[loc.vreg].childAt(op_id, .use);
+        const r: Reg = @intCast(piece.assigned orelse return 0);
+        if (r < first_callee_saved or r >= num_regs) return 0;
+        if (piece.covers(op_id)) return 0;
+        const parent = piece.splitParent();
+        for (parent.split_children.items) |c| {
+            if (c.covers(op_id)) return 0;
+        }
+        return @as(u16, 1) << @intCast(r);
+    }
+
     fn emitParallel(self: *LirAssembler, mem: std.mem.Allocator, moves: []const Move) !void {
         if (moves.len == 0) return;
 
@@ -2368,9 +2530,12 @@ const LirAssembler = struct {
     fn emitMove(self: *LirAssembler, mem: std.mem.Allocator, src: Home, dst: Home) !void {
         if (Home.order(src, dst) == .eq) return;
         switch (dst) {
-            .reg => |d| switch (src) {
-                .reg => |s| try self.appendMov(mem, .{ .mov = .{ .dst = d, .src = s } }),
-                .slot => |s| try self.appendReload(mem, .{ .ldrslot = .{ .dst = d, .slot = s } }),
+            .reg => |d| {
+                self.markWritten(d);
+                switch (src) {
+                    .reg => |s| try self.appendMov(mem, .{ .mov = .{ .dst = d, .src = s } }),
+                    .slot => |s| try self.appendReload(mem, .{ .ldrslot = .{ .dst = d, .slot = s } }),
+                }
             },
             .slot => |d| switch (src) {
                 .reg => |s| try self.appendSpill(mem, .{ .strslot = .{ .slot = d, .src = s } }),
@@ -2444,12 +2609,14 @@ const LirAssembler = struct {
 
         // Emit overflow argument pushes before staging register arguments.
         const has_overflow = push_start < mov_start;
+        var dead_callee: u16 = 0;
         for (push_start..mov_start) |pi| {
             self.cur_origin = b.origins.items[pi];
             switch (b.insns.items[pi]) {
                 .pusharg => |p| {
                     var site: Site = .{ .mem = mem, .out = self, .op_id = bundle_pos };
                     const r = try site.read(p.src);
+                    dead_callee |= self.deadCalleeSavedAt(p.src, bundle_pos);
                     var op: Op = .{};
                     if (p.src == .vreg) op.addReadId(r, p.src.vreg);
                     try self.appendOp(mem, op, .{ .pusharg = .{ .src = r } });
@@ -2466,6 +2633,7 @@ const LirAssembler = struct {
         for (mov_start..call_idx) |mi| {
             const m = b.insns.items[mi].mov;
             const dst_reg = m.dst.preg;
+            dead_callee |= self.deadCalleeSavedAt(m.src, bundle_pos);
             try appendMove(self.arena, &parallel, self.layout.homeOf(m.src, bundle_pos, .use), .{ .reg = dst_reg });
             if (m.src == .vreg) op.addReadId(dst_reg, m.src.vreg);
         }
@@ -2484,7 +2652,13 @@ const LirAssembler = struct {
 
             var site: Site = .{ .mem = mem, .out = self, .op_id = bundle_pos };
             const layout_reg: Reg = if (layout_in_clobbered) reload_a else try site.read(gr.layout);
+            const layout_dead = self.deadCalleeSavedAt(gr.layout, bundle_pos);
             if (gr.layout == .vreg) op.addReadId(layout_reg, gr.layout.vreg);
+            // Flush any dead callee-saved regs except `layout_reg` before `gather_rest` allocates.
+            self.pending_clears |= dead_callee;
+            const to_flush = if (layout_reg < num_regs) self.pending_clears & ~(@as(u16, 1) << @intCast(layout_reg)) else self.pending_clears;
+            self.pending_clears &= ~to_flush;
+            try self.emitClearMask(mem, to_flush);
 
             const dst_reg = site.write(gr.dst);
             if (gr.dst == .vreg) op.setWriteId(dst_reg, gr.dst.vreg);
@@ -2494,11 +2668,17 @@ const LirAssembler = struct {
                 .layout = layout_reg,
             } });
             try site.flush();
+            self.pending_clears |= layout_dead;
+            self.markWritten(dst_reg);
             try self.emitPopRun(mem, saved);
             return call_idx + 1;
         }
 
         try self.emitParallel(mem, parallel.items);
+        // Clear dead callee-saved inputs before entering the call so the callee's GC
+        // cannot see stale dead references in `ec.regs`.
+        self.pending_clears |= dead_callee;
+        try self.flushPendingClears(mem);
 
         var next_idx = call_idx + 1;
         const drop_idx: ?usize = if (next_idx < b.insns.items.len and b.insns.items[next_idx] == .dropargs) blk: {
@@ -2554,9 +2734,12 @@ const LirAssembler = struct {
         return next_idx;
     }
 
-    fn emitGeneric(self: *LirAssembler, mem: std.mem.Allocator, insn: VLirInsn, op_id: u64) !void {
+    fn emitGeneric(self: *LirAssembler, mem: std.mem.Allocator, insn: VLirInsn, op_id: u64, track_dead: bool) !void {
+        if (mayAllocate(insn)) try self.flushPendingClears(mem);
         var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
         var op: Op = .{};
+        var dead_callee: u16 = 0;
+        var written: ?Reg = null;
 
         switch (insn) {
             .mov,
@@ -2598,16 +2781,19 @@ const LirAssembler = struct {
                     if (F == Location) {
                         if (comptime std.mem.eql(u8, name, "dst")) {
                             const d = site.write(val);
+                            written = d;
                             @field(out_payload, name) = d;
                             if (val == .vreg) op.setWriteId(d, val.vreg);
                         } else {
                             const r = try site.read(val);
+                            if (track_dead) dead_callee |= self.deadCalleeSavedAt(val, op_id);
                             @field(out_payload, name) = r;
                             if (val == .vreg) op.addReadId(r, val.vreg);
                         }
                     } else if (F == ?Location) {
                         if (val) |loc| {
                             const r = try site.read(loc);
+                            if (track_dead) dead_callee |= self.deadCalleeSavedAt(loc, op_id);
                             @field(out_payload, name) = r;
                             if (loc == .vreg) op.addReadId(r, loc.vreg);
                         } else {
@@ -2621,6 +2807,8 @@ const LirAssembler = struct {
             },
         }
         try site.flush();
+        if (track_dead) self.pending_clears |= dead_callee;
+        if (written) |w| self.markWritten(w);
     }
 
     fn emitBlock(
@@ -2629,19 +2817,23 @@ const LirAssembler = struct {
         b: *const LirBlock,
         intervals: []const Interval,
         entry_edge_moves: []const Move,
+        entry_edge_clears: u16,
         exit_edge_moves: []const Move,
+        exit_edge_clears: u16,
     ) !?usize {
         var i: usize = 0;
         var term_pc: ?usize = null;
+        self.pending_clears = 0;
 
-        if (entry_edge_moves.len > 0) {
+        if (entry_edge_moves.len > 0 or entry_edge_clears != 0) {
             self.cur_origin = if (b.origins.items.len > 0) b.origins.items[0] else .none;
             try self.emitParallel(mem, entry_edge_moves);
+            self.pending_clears |= entry_edge_clears;
         }
 
         if (b.entry) {
             self.cur_origin = if (b.origins.items.len > 0) b.origins.items[0] else .none;
-            if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .pushframe = self.frame });
+            if (!self.frame.isEmpty()) try self.appendOp(mem, .{}, .{ .pushframe = self.frame });
 
             const entry_pos = b.from + 2;
             var entry_moves: std.ArrayList(Move) = .empty;
@@ -2695,14 +2887,20 @@ const LirAssembler = struct {
                         continue;
                     }
                     try self.emitSplitMovesBefore(mem, op_id);
-                    try self.emitMove(mem, self.layout.homeOf(m.src, op_id, .use), self.layout.homeOf(m.dst, op_id, .def));
+                    const dst_home = self.layout.homeOf(m.dst, op_id, .def);
+                    try self.emitMove(mem, self.layout.homeOf(m.src, op_id, .use), dst_home);
+                    self.pending_clears |= self.deadCalleeSavedAt(m.src, op_id);
+                    if (dst_home == .reg) self.markWritten(dst_home.reg);
                     i += 1;
                     continue;
                 },
                 .ldrarg => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
                     switch (self.layout.homeOf(x.dst, op_id, .def)) {
-                        .reg => |d| try self.appendReload(mem, .{ .ldrarg = .{ .dst = d, .back = x.back } }),
+                        .reg => |d| {
+                            self.markWritten(d);
+                            try self.appendReload(mem, .{ .ldrarg = .{ .dst = d, .back = x.back } });
+                        },
                         .slot => |s| {
                             try self.appendReload(mem, .{ .ldrarg = .{ .dst = reload_a, .back = x.back } });
                             try self.appendSpill(mem, .{ .strslot = .{ .slot = s, .src = reload_a } });
@@ -2713,6 +2911,7 @@ const LirAssembler = struct {
                 },
                 .hget => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const key = try site.read(x.key);
@@ -2734,12 +2933,14 @@ const LirAssembler = struct {
                     if (ret_vreg) |v| op.setWriteId(ret, v);
 
                     try self.appendOp(mem, op, .{ .hget = .{ .recv = recv, .key = key, .saved = @intCast(saved) } });
+                    self.pending_clears |= self.deadCalleeSavedAt(x.recv, op_id) | self.deadCalleeSavedAt(x.key, op_id);
                     try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, true);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .cset => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const key = try site.read(x.key);
@@ -2754,13 +2955,16 @@ const LirAssembler = struct {
                         .value = value,
                         .saved = @intCast(self.save_sets.get(op_id)),
                     } });
+                    self.pending_clears |= self.deadCalleeSavedAt(x.recv, op_id) | self.deadCalleeSavedAt(x.key, op_id) | self.deadCalleeSavedAt(x.value, op_id);
                     i += 1;
                     continue;
                 },
                 inline .cget, .cgeti, .isa, .binop, .binopi => |x, tag| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     var op: Op = .{};
+                    var dead_callee: u16 = 0;
                     const saved = self.save_sets.get(op_id);
                     const dead = x.dst == .vreg and isDeadDef(intervals, x.dst.vreg, op_id);
                     const dst_home = if (dead) null else self.layout.homeOf(x.dst, op_id, .def);
@@ -2781,6 +2985,7 @@ const LirAssembler = struct {
                             @field(out_payload, name) = @intCast(saved);
                         } else if (F == Location) {
                             const r = try site.read(val);
+                            dead_callee |= self.deadCalleeSavedAt(val, op_id);
                             @field(out_payload, name) = r;
                             if (val == .vreg) op.addReadId(r, val.vreg);
                         } else {
@@ -2788,9 +2993,12 @@ const LirAssembler = struct {
                         }
                     }
                     try self.appendOp(mem, op, @unionInit(LirInsn, @tagName(tag), out_payload));
+                    self.pending_clears |= dead_callee;
                     if (dst_home) |h| {
                         if (h == .slot) {
                             try self.appendSpill(mem, .{ .strslot = .{ .slot = h.slot, .src = dst_reg } });
+                        } else {
+                            self.markWritten(h.reg);
                         }
                     }
                     i += 1;
@@ -2798,6 +3006,7 @@ const LirAssembler = struct {
                 },
                 .defclass => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cbase = try site.read(x.cbase);
                     const cref = try site.read(x.cref);
@@ -2819,12 +3028,14 @@ const LirAssembler = struct {
                         .name = x.name,
                         .child = x.child,
                     } });
+                    self.pending_clears |= self.deadCalleeSavedAt(x.cbase, op_id) | self.deadCalleeSavedAt(x.cref, op_id) | self.deadCalleeSavedAt(x.super, op_id);
                     try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defsclass => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const cref = try site.read(x.cref);
@@ -2842,12 +3053,14 @@ const LirAssembler = struct {
                         .cref = cref,
                         .child = x.child,
                     } });
+                    self.pending_clears |= self.deadCalleeSavedAt(x.recv, op_id) | self.deadCalleeSavedAt(x.cref, op_id);
                     try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defmodule => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cbase = try site.read(x.cbase);
                     const cref = try site.read(x.cref);
@@ -2866,12 +3079,14 @@ const LirAssembler = struct {
                         .name = x.name,
                         .child = x.child,
                     } });
+                    self.pending_clears |= self.deadCalleeSavedAt(x.cbase, op_id) | self.deadCalleeSavedAt(x.cref, op_id);
                     try self.emitRetTail(mem, ret_vreg, op_id + 2, saved, false);
                     i += if (ret_vreg != null) 2 else 1;
                     continue;
                 },
                 .defmethod => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     const saved = self.save_sets.get(op_id);
                     try self.emitPushRun(mem, saved);
                     try self.appendOp(mem, .{}, .{ .defmethod = x });
@@ -2881,6 +3096,7 @@ const LirAssembler = struct {
                 },
                 .defsmethod => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const recv = try site.read(x.recv);
                     const cref = try site.read(x.cref);
@@ -2896,11 +3112,13 @@ const LirAssembler = struct {
                         .child = x.child,
                     } });
                     try self.emitPopRun(mem, saved);
+                    self.pending_clears |= self.deadCalleeSavedAt(x.recv, op_id) | self.deadCalleeSavedAt(x.cref, op_id);
                     i += 1;
                     continue;
                 },
                 .alias => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    try self.flushPendingClears(mem);
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
                     const cref = try site.read(x.cref);
                     const new_name = try site.read(x.new_name);
@@ -2918,14 +3136,22 @@ const LirAssembler = struct {
                         .lock = x.lock,
                     } });
                     try self.emitPopRun(mem, saved);
+                    self.pending_clears |= self.deadCalleeSavedAt(x.cref, op_id) | self.deadCalleeSavedAt(x.new_name, op_id) | self.deadCalleeSavedAt(x.old_name, op_id);
                     i += 1;
                     continue;
                 },
                 .leave => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    self.pending_clears = 0;
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
-                    const src = try site.read(x.src);
-                    if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .popframe = self.frame });
+                    var src = try site.read(x.src);
+                    if (!self.frame.isEmpty()) {
+                        if (src < num_regs and (self.frame.preserved & (@as(u16, 1) << @intCast(src))) != 0) {
+                            try self.appendMov(mem, .{ .mov = .{ .dst = ret, .src = src } });
+                            src = ret;
+                        }
+                        try self.appendOp(mem, .{}, .{ .popframe = self.frame });
+                    }
                     var op: Op = .{};
                     if (x.src == .vreg) op.addReadId(src, x.src.vreg);
                     try self.appendOp(mem, op, .{ .leave = .{ .src = src } });
@@ -2934,9 +3160,16 @@ const LirAssembler = struct {
                 },
                 .throw => |x| {
                     try self.emitSplitMovesBefore(mem, op_id);
+                    self.pending_clears = 0;
                     var site: Site = .{ .mem = mem, .out = self, .op_id = op_id };
-                    const src = try site.read(x.src);
-                    if (self.frame.slots != 0) try self.appendOp(mem, .{}, .{ .popframe = self.frame });
+                    var src = try site.read(x.src);
+                    if (!self.frame.isEmpty()) {
+                        if (src < num_regs and (self.frame.preserved & (@as(u16, 1) << @intCast(src))) != 0) {
+                            try self.appendMov(mem, .{ .mov = .{ .dst = ret, .src = src } });
+                            src = ret;
+                        }
+                        try self.appendOp(mem, .{}, .{ .popframe = self.frame });
+                    }
                     var op: Op = .{};
                     if (x.src == .vreg) op.addReadId(src, x.src.vreg);
                     try self.appendOp(mem, op, .{ .throw = .{ .src = src, .kind = x.kind } });
@@ -2946,18 +3179,21 @@ const LirAssembler = struct {
                 .jump => {
                     try self.emitSplitMovesBefore(mem, op_id);
                     if (exit_edge_moves.len > 0) try self.emitParallel(mem, exit_edge_moves);
-                    try self.emitGeneric(mem, insn, op_id);
+                    self.pending_clears |= exit_edge_clears;
+                    try self.flushPendingClears(mem);
+                    try self.emitGeneric(mem, insn, op_id, false);
                     i += 1;
                 },
                 .brif, .brcmp, .brcmpi => {
                     try self.emitSplitMovesBefore(mem, op_id);
-                    try self.emitGeneric(mem, insn, op_id);
+                    try self.flushPendingClears(mem);
+                    try self.emitGeneric(mem, insn, op_id, false);
                     term_pc = self.currentPosition() - 1;
                     i += 1;
                 },
                 else => {
                     try self.emitSplitMovesBefore(mem, op_id);
-                    try self.emitGeneric(mem, insn, op_id);
+                    try self.emitGeneric(mem, insn, op_id, true);
                     i += 1;
                 },
             }
@@ -3234,6 +3470,7 @@ fn floatImmediate(val: f64) Immediate {
 
 fn verify(insns: []const LirInsn) !void {
     var slots: ?Slot = null;
+    var preserved: ?u16 = null;
     var pushed: ?u16 = null;
     var arg_depth: usize = 0;
 
@@ -3247,8 +3484,11 @@ fn verify(insns: []const LirInsn) !void {
             },
             .pushframe, .popframe => |f| {
                 if (slots) |s| {
-                    if (s != f.slots) return error.FrameSizeMismatch;
-                } else slots = f.slots;
+                    if (s != f.slots or preserved.? != f.preserved) return error.FrameSizeMismatch;
+                } else {
+                    slots = f.slots;
+                    preserved = f.preserved;
+                }
             },
             .ldrslot => |x| {
                 if (x.slot >= (slots orelse return error.SlotBeforeFrame)) return error.SlotOutOfFrame;
@@ -3270,6 +3510,12 @@ fn verify(insns: []const LirInsn) !void {
             },
             .binop, .binopi, .cget, .cgeti, .cset, .isa => {},
             else => if (insn.savedMask() != 0) try popSurvivors(&pushed, insn.savedMask(), arg_depth),
+        }
+        if (insn.operands().write) |dst| {
+            if (dst >= first_callee_saved and dst < num_regs) {
+                const p = preserved orelse return error.ClobberedUnpreservedRegister;
+                if (p & (@as(u16, 1) << @intCast(dst)) == 0) return error.ClobberedUnpreservedRegister;
+            }
         }
     }
     if (pushed != null) return error.PushWithoutPop;
@@ -3564,6 +3810,9 @@ const Checker = struct {
                 const x = insn.mov;
                 regs[x.dst] = regs[x.src];
             },
+            .clear => {
+                regs[insn.ldrimm.dst] = .unknown;
+            },
             .spill => switch (insn) {
                 .strslot => |x| slots[x.slot] = regs[x.src],
                 .pushregs => |x| {
@@ -3587,6 +3836,10 @@ const Checker = struct {
                     .dropargs => |x| if (!x.dynamic) {
                         if (stack.items.len < x.count + 1) return error.DropWithoutPush;
                         stack.items.len -= x.count + 1;
+                    },
+                    .popframe => |f| {
+                        var m = f.preserved;
+                        while (m != 0) : (m &= m - 1) regs[@ctz(m)] = .unknown;
                     },
                     .binop, .binopi, .cget, .cgeti, .cset, .isa => {
                         const lost = insn.clobbered() & ~insn.savedMask();
@@ -4194,9 +4447,10 @@ pub fn printInsn(insn: anytype, w: *std.Io.Writer) !void {
         },
         .pushframe, .popframe => |f| {
             try w.print("slots={d}", .{f.slots});
-            if (f.preserved.len > 0) {
+            if (f.preserved != 0) {
+                var buf: [total_regs]Reg = undefined;
                 try w.print(", preserved=", .{});
-                try writeRegList(f.preserved, w);
+                try writeRegList(expandMask(f.preserved, &buf), w);
             }
         },
         .jump => |x| try writeTarget(T, x.target, w),
@@ -4471,10 +4725,10 @@ fn writeValue(val: Value, w: *std.Io.Writer) !void {
 test "BlockMap splits a sequence at its leaders" {
     const mem = std.testing.allocator;
     const insns = [_]LirInsn{
-        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } }, // 0
+        .{ .pushframe = .{ .slots = 0 } }, // 0
         .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 3 } }, // 1
         .{ .jump = .{ .target = 3 } }, // 2  — a target
-        .{ .popframe = .{ .slots = 0, .preserved = &.{} } }, // 3  — a target
+        .{ .popframe = .{ .slots = 0 } }, // 3  — a target
         .{ .leave = .{ .src = 0 } }, // 4
     };
 
@@ -4510,7 +4764,7 @@ test "BlockMap starts a block at a landing pad nothing branches to" {
     // Straight line: nothing branches anywhere, so without the catch table the whole
     // sequence is one block and pc 2 is in the middle of it.
     const insns = [_]LirInsn{
-        .{ .pushframe = .{ .slots = 0, .preserved = &.{} } }, // 0
+        .{ .pushframe = .{ .slots = 0 } }, // 0
         .{ .ldrimm = .{ .dst = 0, .val = .{ .imm = .qnil } } }, // 1
         .{ .ldrexc = .{ .dst = 0 } }, // 2 — the pad
         .{ .leave = .{ .src = 0 } }, // 3
@@ -4534,10 +4788,10 @@ test "BlockMap starts a block at a landing pad nothing branches to" {
 
 test "verify accepts resolved targets and a balanced frame" {
     const insns = [_]LirInsn{
-        .{ .pushframe = .{ .slots = 2, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 2 } },
         .{ .brif = .{ .cond = 0, .truthy = 2, .falsy = 3 } },
         .{ .jump = .{ .target = 3 } },
-        .{ .popframe = .{ .slots = 2, .preserved = &.{} } },
+        .{ .popframe = .{ .slots = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
     try verify(&insns);
@@ -4553,11 +4807,24 @@ test "verify rejects a target lowering never resolved" {
 
 test "verify rejects a teardown that disagrees with its setup" {
     const insns = [_]LirInsn{
-        .{ .pushframe = .{ .slots = 3, .preserved = &.{} } },
-        .{ .popframe = .{ .slots = 2, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 3 } },
+        .{ .popframe = .{ .slots = 2 } },
         .{ .leave = .{ .src = 0 } },
     };
     try std.testing.expectError(error.FrameSizeMismatch, verify(&insns));
+
+    const bad_preserved = [_]LirInsn{
+        .{ .pushframe = .{ .slots = 0, .preserved = 1 << first_callee_saved } },
+        .{ .popframe = .{ .slots = 0, .preserved = 0 } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.FrameSizeMismatch, verify(&bad_preserved));
+
+    const unpreserved_write = [_]LirInsn{
+        .{ .ldrimm = .{ .dst = first_callee_saved, .val = .{ .imm = .qnil } } },
+        .{ .leave = .{ .src = 0 } },
+    };
+    try std.testing.expectError(error.ClobberedUnpreservedRegister, verify(&unpreserved_write));
 }
 
 test "compile lowers to a flat LIR with resolved targets" {
@@ -4859,7 +5126,7 @@ test "self used as a value is loaded from the frame" {
     _ = try indexOf(insns, .ldrself);
 }
 
-test "compile saves exactly the registers a call site would destroy" {
+test "compile keeps cross-call values in callee-saved registers instead of pushing at calls" {
     const allocator = std.testing.allocator;
 
     const cfg = try function_mod.compileScope(allocator, "test",
@@ -4873,57 +5140,59 @@ test "compile saves exactly the registers a call site would destroy" {
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    var buf: [total_regs]Reg = undefined;
-    const save = pushedRegs(insns, try indexOf(insns, .pushregs), &buf);
+    const x_reg = try dstOfConst(insns, try fixnum(1));
+    const two_reg = try dstOfConst(insns, try fixnum(2));
+    try std.testing.expect(x_reg >= first_callee_saved);
+    try std.testing.expect(two_reg < first_callee_saved);
+    try std.testing.expectEqual(@as(u16, 1) << @intCast(x_reg), insns[0].pushframe.preserved);
 
-    try std.testing.expectEqual(@as(usize, 1), save.len);
-
-    try std.testing.expectEqual(save[0], try dstOfConst(insns, try fixnum(1)));
-    try std.testing.expect(std.mem.indexOfScalar(Reg, save, try dstOfConst(insns, try fixnum(2))) == null);
-
-    var runs: usize = 0;
     for (insns) |insn| {
-        if (insn == .pushregs) runs += 1;
+        try std.testing.expect(insn != .pushregs);
+        try std.testing.expect(insn != .popregs);
+        if (insn == .call) try std.testing.expectEqual(@as(u16, 0), insn.call.saved);
     }
-    try std.testing.expectEqual(1, runs);
 }
 
-fn builtinSaves(code: []const u8) !struct { saved: u16, x: Reg } {
+fn builtinSaves(code: []const u8) !struct { saved: u16, preserved: u16, x: Reg } {
     const allocator = std.testing.allocator;
     const cfg = try function_mod.compileBuiltinScope(allocator, "test", code);
     defer cfg.deinit();
     const compiled = try compile(allocator, cfg);
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
+    const preserved: u16 = if (insns[0] == .pushframe) insns[0].pushframe.preserved else 0;
     return .{
         .saved = insns[try indexOf(insns, .invokebuiltin)].invokebuiltin.saved,
+        .preserved = preserved,
         .x = try dstOfConst(insns, try fixnum(1)),
     };
 }
 
-test "compile saves only the argument window around a leaf primitive" {
-    // Even when `x` is defined first (and would otherwise take r0), fixed
-    // intervals on the leaf primitive's argument window steer `x` out of r0 so
-    // nothing needs saving.
+test "compile steers cross-call values around leaf and reentering primitives" {
+    // Leaf primitive: `x` stays in a caller-saved reg outside arg(0), nothing saved or preserved.
     const leaf = try builtinSaves(
         \\ x = 1
         \\ y = 2
         \\ Primitive.rb_class_superclass(y)
         \\ puts x
     );
-    try std.testing.expect(leaf.x != 0);
-    try std.testing.expectEqual(0, leaf.saved);
+    try std.testing.expect(leaf.x != 0 and leaf.x < first_callee_saved);
+    try std.testing.expectEqual(@as(u16, 0), leaf.saved);
+    try std.testing.expectEqual(@as(u16, 0), leaf.preserved);
 
+    // Reentering primitive: `x` spans the call in a callee-saved register, so nothing is pushed at the call.
     const reenters = try builtinSaves(
         \\ y = 2
         \\ x = 1
         \\ Primitive.rb_method_klass(y)
         \\ puts x
     );
-    try std.testing.expectEqual(@as(u16, 1) << @intCast(reenters.x), reenters.saved);
+    try std.testing.expect(reenters.x >= first_callee_saved);
+    try std.testing.expectEqual(@as(u16, 0), reenters.saved);
+    try std.testing.expectEqual(@as(u16, 1) << @intCast(reenters.x), reenters.preserved);
 }
 
-test "compile pops a call's survivors in the call unless overflow args sit above them" {
+test "compile avoids call-site saves across normal and overflow calls using callee-saved regs" {
     const allocator = std.testing.allocator;
 
     const cfg = try function_mod.compileScope(allocator, "test",
@@ -4938,24 +5207,60 @@ test "compile pops a call's survivors in the call unless overflow args sit above
     defer compiled.deinit(allocator);
     const insns = compiled.insns;
 
-    var fused: usize = 0;
-    var explicit: usize = 0;
-    for (insns, 0..) |insn, i| {
-        if (insn != .pushregs) continue;
-        const call = i + try indexOf(insns[i..], .call);
-        const x = insns[call].call;
-        if (x.argc > max_args) {
-            try std.testing.expectEqual(0, x.saved);
-            const drop = call + try indexOf(insns[call..], .dropargs);
-            try std.testing.expectEqual(insn.pushregs.mask, insns[drop + 1].popregs.mask);
-            explicit += 1;
-        } else {
-            try std.testing.expectEqual(insn.pushregs.mask, x.saved);
-            fused += 1;
-        }
+    const x_reg = try dstOfConst(insns, try fixnum(1));
+    try std.testing.expect(x_reg >= first_callee_saved);
+    try std.testing.expect(insns[0].pushframe.preserved & (@as(u16, 1) << @intCast(x_reg)) != 0);
+    try std.testing.expectEqual(@as(u16, 0), insns[0].pushframe.preserved & ~@as(u16, @intCast(callee_saved_mask)));
+    for (insns) |insn| {
+        try std.testing.expect(insn != .pushregs);
+        try std.testing.expect(insn != .popregs);
+        if (insn == .call) try std.testing.expectEqual(@as(u16, 0), insn.call.saved);
     }
-    try std.testing.expectEqual(1, fused);
-    try std.testing.expectEqual(1, explicit);
+}
+
+test "compile spills excess cross-call values when all callee-saved registers are full" {
+    const allocator = std.testing.allocator;
+
+    const cfg = try function_mod.compileScope(allocator, "test",
+        \\ a = 1; b = 2; c = 3; d = 4; e = 5; f = 6; g = 7; h = 8; i = 9
+        \\ puts 0
+        \\ puts a, b, c, d, e, f, g, h, i
+    );
+    defer cfg.deinit();
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+
+    try std.testing.expectEqual(@as(u16, @intCast(callee_saved_mask)), insns[0].pushframe.preserved);
+    try std.testing.expect(insns[0].pushframe.slots >= 1);
+    for (insns) |insn| {
+        try std.testing.expect(insn != .pushregs);
+        try std.testing.expect(insn != .popregs);
+    }
+}
+
+test "compile moves a callee-saved return value out before popframe" {
+    const allocator = std.testing.allocator;
+
+    const outer = try function_mod.compileScope(allocator, "test",
+        \\ def f(x)
+        \\   puts 1
+        \\   x
+        \\ end
+    );
+    defer outer.deinit();
+    const cfg = outer.children[0];
+
+    const compiled = try compile(allocator, cfg);
+    defer compiled.deinit(allocator);
+    const insns = compiled.insns;
+
+    const pf = insns[0].pushframe;
+    try std.testing.expect(pf.preserved != 0);
+    const leave_idx = try indexOf(insns, .leave);
+    const leave_reg = insns[leave_idx].leave.src;
+    try std.testing.expect(leave_reg < first_callee_saved);
 }
 
 test "compile leaves a parameter in the register it arrived in" {
@@ -5064,7 +5369,7 @@ test "compile handles two arguments reading one register" {
     }, insns[c - 3 .. c]);
 }
 
-test "compile gets a call result out of ret before restoring over it" {
+test "compile keeps cross-call receiver in callee-saved reg so call result stays in ret" {
     const allocator = std.testing.allocator;
 
     const cfg = try function_mod.compileScope(allocator, "test",
@@ -5080,10 +5385,10 @@ test "compile gets a call result out of ret before restoring over it" {
     const insns = compiled.insns;
 
     const c = try indexOf(insns, .call);
-    try std.testing.expect(insns[c].call.saved != 0);
+    try std.testing.expectEqual(@as(u16, 0), insns[c].call.saved);
+    try std.testing.expect(insns[0].pushframe.preserved != 0);
     try std.testing.expect(insns[c + 1] == .mov);
-    try std.testing.expectEqual(ret_scratch, insns[c + 1].mov.src);
-    try std.testing.expect(insns[c].call.saved & (1 << ret) != 0);
+    try std.testing.expectEqual(ret, insns[c + 1].mov.src);
 }
 
 fn insnLine(buf: []u8, op: []const u8, operands: []const u8) ![]const u8 {
@@ -5119,10 +5424,9 @@ test "dump renders scratch registers, register sets, and branch targets" {
     var linebuf: [64]u8 = undefined;
 
     try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "mov", "reload_b, r1")) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, ", reload_a\n") != null);
-
-    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "pushregs", "{r0, r1}")) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "pops={r0, r1}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "preserved={r8, r9}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "pushframe", "slots=0, preserved={r8, r9}")) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try insnLine(&linebuf, "popframe", "slots=0, preserved={r8, r9}")) != null);
 
     const compiled = try compile(allocator, cfg);
     defer compiled.deinit(allocator);
@@ -5196,17 +5500,26 @@ test "a spilled value is stored where it is defined and reloaded where it is rea
     }
 }
 
-test "a spilled call result is stored from ret_scratch once the call restores over ret" {
+test "a spilled binop result is stored from ret_scratch when binop saves over ret" {
     const allocator = std.testing.allocator;
 
-    // `s` (v0) stays live in r0 across `foo`, while `foo`'s result is live into
-    // `rescue` (so it must spill to a slot on definition): `foo` restores r0 and
-    // leaves its return value in `ret_scratch`.
-    const cfg = try function_mod.compileScope(allocator, "test",
-        \\ s = baz
-        \\ foo + (begin; bar; rescue; 1; end) + s
+    // `a` stays live in r0 across `a + 1` (dead before `begin..rescue`), while `x`
+    // is live into `rescue` (so it must spill on definition): `binopi` saves r0 for
+    // its slow path and stages its result through `ret_scratch`.
+    const outer = try function_mod.compileSealedScope(allocator, "test",
+        \\ def f(a)
+        \\   x = a + 1
+        \\   y = a + 2
+        \\   begin
+        \\     bar
+        \\   rescue
+        \\     x
+        \\   end
+        \\   y
+        \\ end
     );
-    defer cfg.deinit();
+    defer outer.deinit();
+    const cfg = outer.children[0];
 
     const compiled = try compileWithRegs(allocator, cfg, 1);
     defer compiled.deinit(allocator);
@@ -5214,7 +5527,7 @@ test "a spilled call result is stored from ret_scratch once the call restores ov
 
     var with_pops: usize = 0;
     for (insns, 0..) |insn, i| {
-        if ((insn != .call and insn != .binop and insn != .binopi) or i + 1 == insns.len) continue;
+        if ((insn != .binop and insn != .binopi) or i + 1 == insns.len) continue;
         const next = insns[i + 1];
         if (next != .strslot) continue;
         if (insn.savedMask() & (1 << ret) != 0) {
@@ -5333,7 +5646,7 @@ test "Site hands out one scratch per distinct spilled operand and runs out loudl
 
     var out = LirAssembler.init(
         .{ .intervals = &intervals, .env_base = 10 },
-        .{ .slots = 15, .preserved = &.{} },
+        .{ .slots = 15 },
         allocator,
         regalloc.SaveSets.empty,
         &.{},

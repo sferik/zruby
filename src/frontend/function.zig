@@ -3761,7 +3761,8 @@ test "fib's branch takes its comparison, its arithmetic its constants, and each 
         },
         .subi => subi += 1,
         .leave => leaves += 1,
-        .lt, .tst, .brif, .ldrimm, .jump => return error.TestUnexpectedResult,
+        .ldrimm => |x| if (x.val != .imm or x.val.imm != .qnil) return error.TestUnexpectedResult,
+        .lt, .tst, .brif, .jump => return error.TestUnexpectedResult,
         else => {},
     };
     try std.testing.expectEqual(1, brcmpi);

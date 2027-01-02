@@ -24,7 +24,10 @@
 //!                     | spill slot 1                        |  |  register spills: slots
 //!                 ... | ...                                 |  |  [env_size, N), reached
 //!                     |                                     |  /  by ldrslot/strslot
-//!                     +=====================================+
+//!                     +-------------------------------------+
+//!  base + slots  ---> | preserved reg 0                     |  \  callee-saved regs (r8..r15)
+//!                 ... | ...                                 |  /  saved by pushframe, restored
+//!                     +=====================================+     by popframe or unwind
 //!                     | survivor 0                          |  \
 //!                     | survivor 1                          |  |  saved by pushregs before
 //!                 ... | ...                                 |  |  a call, popped as it returns;
@@ -838,23 +841,53 @@ pub const VM = struct {
         at.v.reload(at.stack[st.fp + frame_method]);
     }
 
+    /// Restore the callee-saved registers a frame saved in its `pushframe`.
+    fn restoreFramePreserved(self: *VM, fp: usize) void {
+        const words = method_mod.codeIseq(self.ec.stack[fp + frame_method]).cast(RISeq).insns();
+        const first: FrameOp = @bitCast(words[0]);
+        if (first.op != .pushframe or first.preserved == 0) return;
+        var at = fp + frame_header_len + first.slots;
+        var m = first.preserved;
+        while (m != 0) : (m &= m - 1) {
+            self.ec.regs[@ctz(m)] = self.ec.stack[at];
+            at += 1;
+        }
+    }
+
+    fn restoreUnwoundPreserved(self: *VM, cur_fp: usize, cur_pc: usize, stop_fp: usize, inclusive: bool) void {
+        var fp = cur_fp;
+        while (true) {
+            if (!inclusive and fp == stop_fp) return;
+            if (fp != cur_fp or cur_pc != 0) self.restoreFramePreserved(fp);
+            if (fp == stop_fp) return;
+            fp = @intCast(self.ec.stack[fp + frame_prev_fp].toInt());
+        }
+    }
+
     noinline fn intoHandlerState(self: *VM, err: Error, cur_fp: usize, cur_pc: usize, entry_sp: usize) Error!FrameState {
         if (err != error.RubyException) return err;
         if (self.throwTarget() == null) self.captureBacktrace(cur_fp, cur_pc, .qnil) catch {};
         const unwound = self.unwind(cur_fp, cur_pc, entry_sp);
         if (self.rt.trace_events != 0) self.traceUnwind(cur_fp, cur_pc, unwound, entry_sp);
-        const landing = switch (unwound orelse return error.RubyException) {
-            .pad => |pad| pad,
+        const landing = switch (unwound orelse {
+            self.restoreUnwoundPreserved(cur_fp, cur_pc, entry_sp, true);
+            return error.RubyException;
+        }) {
+            .pad => |pad| blk: {
+                self.restoreUnwoundPreserved(cur_fp, cur_pc, pad.fp, false);
+                break :blk pad;
+            },
             .leave => |done| {
+                self.restoreUnwoundPreserved(cur_fp, cur_pc, done, true);
                 if (done == entry_sp) return error.RubyException;
                 return self.leaveFrameState(done, self.finishThrow());
             },
         };
         const base = landing.fp + frame_header_len;
-        // Everything the frame pushed above its slots is gone — the pop that would
-        // have balanced it is on the normal path, which is the path not taken. The slots
-        // themselves stay, and are where every value the pad reads lives.
-        const sp = base + frameSlots(self.ec.stack[landing.fp + frame_method]);
+        // Everything the frame pushed above its slots and preserved registers is gone
+        // — the pop that would have balanced it is on the normal path, which is the
+        // path not taken. The slots and preserved registers stay.
+        const sp = base + frameSize(self.ec.stack[landing.fp + frame_method]);
         self.ec.sp = sp;
         self.ec.fp = landing.fp;
         return .{ .fp = landing.fp, .sp = sp, .pc = landing.pc };
@@ -1159,10 +1192,11 @@ pub const VM = struct {
         defer scope.release();
         if (!normally and self.isBuiltinFrame(fp) and !self.reportsBuiltin(fp)) return;
         const value = scope.holdRef(if (normally) self.ec.regs[@as(Leave, @bitCast(self.frameIseq(fp).insns()[pc])).src] else thrown.?);
-        // The `popframe` before a `leave` dropped the frame's slots, which `binding` reads.
+        // The `popframe` before a `leave` dropped the frame's slots (and preserved regs),
+        // which `binding` reads and an unwind from a trace callback may still inspect.
         const sp = self.ec.sp;
         defer self.ec.sp = sp;
-        if (normally) self.ec.sp = @max(sp, fp + frame_header_len + frameSlots(self.frameCode(fp)));
+        if (normally) self.ec.sp = @max(sp, fp + frame_header_len + frameSize(self.frameCode(fp)));
 
         if (self.nativeFrame(fp) or self.frameIseq(fp).trusted) {
             const from = self.callSite(fp) orelse return;
@@ -3616,7 +3650,7 @@ pub const VM = struct {
         const regs = &self.ec.regs;
         var result = regs[x.src];
         const base = fp + frame_header_len;
-        const sp = @max(sp_in, base + frameSlots(self.ec.stack[fp + frame_method]));
+        const sp = @max(sp_in, base + frameSize(self.ec.stack[fp + frame_method]));
         self.ec.sp = sp;
 
         const target = if (x.is_break) blk: {
@@ -3667,6 +3701,7 @@ pub const VM = struct {
             }
             return err;
         }
+        self.restoreUnwoundPreserved(fp, pc, target, true);
         if (target == entry_sp) return .{ .leave_entry = result };
         return .{ .resume_frame = self.leaveFrameState(target, result) };
     }
@@ -5276,8 +5311,9 @@ pub const VM = struct {
             },
             .pushframe => {
                 const x: FrameOp = @bitCast(word);
-                // `base` is `fp + frame_header_len`, set when // the frame was pushed.
-                if (sp + x.slots > ec.stack.len) {
+                const total: usize = @as(usize, x.slots) + @popCount(x.preserved);
+                // `base` is `fp + frame_header_len`, set when the frame was pushed.
+                if (sp + total > ec.stack.len) {
                     ec.sp = sp;
                     try self.intoHandler(self.overflow(), cursor, entry_sp);
                     word = v.fetch(publish, pc);
@@ -5286,12 +5322,18 @@ pub const VM = struct {
                 // Fill the stack with undef
                 if (x.slots != 0) @memset(std.mem.sliceAsBytes(stack[sp..][0..x.slots]), Value.undef_fill_byte);
                 sp += x.slots;
+                var m = x.preserved;
+                while (m != 0) : (m &= m - 1) {
+                    stack[sp] = regs[@ctz(m)];
+                    sp += 1;
+                }
                 pc += 1;
                 word = v.fetch(publish, pc);
                 continue :vm opOf(word);
             },
             .popframe => {
                 const x: FrameOp = @bitCast(word);
+                if (x.preserved != 0) restoreRegs(stack, &sp, regs, x.preserved);
                 sp -= x.slots;
                 pc += 1;
                 word = v.fetch(publish, pc);
@@ -6076,6 +6118,14 @@ fn frameSlots(method: Value) u16 {
     return if (first.op == .pushframe) first.slots else 0;
 }
 
+/// Total words `pushframe` reserves above the header: env/spill slots plus saved
+/// callee-saved registers.
+fn frameSize(method: Value) usize {
+    const words = method_mod.codeIseq(method).cast(RISeq).insns();
+    const first: FrameOp = @bitCast(words[0]);
+    return if (first.op == .pushframe) @as(usize, first.slots) + @popCount(first.preserved) else 0;
+}
+
 /// The dispatch loop's cached view of the ISeq cell it is executing: the word stream
 /// and the four pools its operands index into, derived once instead of re-chased
 /// through the frame on every instruction.
@@ -6700,7 +6750,7 @@ pub const Call = bitpack struct(u64) {
     _pad: u2 = 0,
     saved: u16 = 0,
 };
-pub const FrameOp = bitpack struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, _pad: u32 = 0 };
+pub const FrameOp = bitpack struct(u64) { op: Op, _pad0: u8 = 0, slots: u16, preserved: u16 = 0, _pad: u16 = 0 };
 pub const Jump = bitpack struct(u64) { op: Op, _pad0: u8 = 0, target: u32, _pad: u16 = 0 };
 pub const Brif = bitpack struct(u64) { op: Op, cond: u8, truthy: u24, falsy: u24 };
 pub const BrCmp = bitpack struct(u64) { op: Op, lhs: u8, rhs: u8, truthy: u20, falsy: u20 };
@@ -7627,20 +7677,8 @@ const Pools = struct {
             }),
             .pushregs => |x| @bitCast(RegMask{ .op = .pushregs, .mask = x.mask }),
             .popregs => |x| @bitCast(RegMask{ .op = .popregs, .mask = x.mask }),
-            // `preserved` is empty because nothing is callee-saved: every register is
-            // caller-saved and each call site pushes exactly what spans it, so there is
-            // nothing left for a prologue to preserve. Rather
-            // than carry a permanently-zero register mask in the word, error if it ever
-            // stops being empty. A vestigial field nobody sets is how a format grows a
-            // hole; an error is how the next person finds out the convention changed.
-            .pushframe => |x| if (x.preserved.len > 0)
-                error.PreservedRegistersUnsupported
-            else
-                @bitCast(FrameOp{ .op = .pushframe, .slots = x.slots }),
-            .popframe => |x| if (x.preserved.len > 0)
-                error.PreservedRegistersUnsupported
-            else
-                @bitCast(FrameOp{ .op = .popframe, .slots = x.slots }),
+            .pushframe => |x| @bitCast(FrameOp{ .op = .pushframe, .slots = x.slots, .preserved = x.preserved }),
+            .popframe => |x| @bitCast(FrameOp{ .op = .popframe, .slots = x.slots, .preserved = x.preserved }),
             .jump => |x| @bitCast(Jump{ .op = .jump, .target = try p.target(u32, x.target) }),
             .brif => |x| @bitCast(Brif{
                 .op = .brif,
@@ -8641,8 +8679,8 @@ pub fn toLir(mem: std.mem.Allocator, rt: *Runtime, iseq: *RISeq, word: u64) !lir
         },
         .pushregs => |x| .{ .pushregs = .{ .mask = x.mask } },
         .popregs => |x| .{ .popregs = .{ .mask = x.mask } },
-        .pushframe => |x| .{ .pushframe = .{ .slots = x.slots, .preserved = &.{} } },
-        .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = &.{} } },
+        .pushframe => |x| .{ .pushframe = .{ .slots = x.slots, .preserved = x.preserved } },
+        .popframe => |x| .{ .popframe = .{ .slots = x.slots, .preserved = x.preserved } },
         .jump => |x| .{ .jump = .{ .target = x.target } },
         .brif => |x| .{ .brif = .{ .cond = x.cond, .truthy = x.truthy, .falsy = x.falsy } },
         // Never encoded: the encoder picks one of the `br<cmp>` ops.
@@ -9026,12 +9064,12 @@ test "every opcode round-trips its own fields" {
             .want = .{ .popregs = .{ .op = .popregs, .mask = 0b1011 } },
         },
         .{
-            .insn = .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
-            .want = .{ .pushframe = .{ .op = .pushframe, .slots = 9 } },
+            .insn = .{ .pushframe = .{ .slots = 9, .preserved = 0x0300 } },
+            .want = .{ .pushframe = .{ .op = .pushframe, .slots = 9, .preserved = 0x0300 } },
         },
         .{
-            .insn = .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
-            .want = .{ .popframe = .{ .op = .popframe, .slots = 9 } },
+            .insn = .{ .popframe = .{ .slots = 9, .preserved = 0x0300 } },
+            .want = .{ .popframe = .{ .op = .popframe, .slots = 9, .preserved = 0x0300 } },
         },
         .{
             .insn = .{ .jump = .{ .target = 40000 } },
@@ -9317,8 +9355,8 @@ test "every instruction survives a trip through the ISeq" {
         .{ .binopi = .{ .dst = 3, .lhs = 1, .imm = 42, .kind = .bitand, .saved = 0x8001 } },
         .{ .pushregs = .{ .mask = 0x8001 } },
         .{ .popregs = .{ .mask = 0x8001 } },
-        .{ .pushframe = .{ .slots = 9, .preserved = &.{} } },
-        .{ .popframe = .{ .slots = 9, .preserved = &.{} } },
+        .{ .pushframe = .{ .slots = 9, .preserved = 0x0300 } },
+        .{ .popframe = .{ .slots = 9, .preserved = 0x0300 } },
         .{ .jump = .{ .target = 3 } },
         .{ .brif = .{ .cond = 1, .truthy = 2, .falsy = 3 } },
         .{ .leave = .{ .src = 1 } },
@@ -9648,14 +9686,6 @@ test "the encoder rejects what it cannot narrow" {
         // catching it here is cheaper than at 256.
         .{ .insn = .{ .mov = .{ .dst = lir.total_regs, .src = 0 } }, .want = error.RegisterOutOfRange },
         .{ .insn = .{ .leave = .{ .src = 500 } }, .want = error.RegisterOutOfRange },
-        .{
-            .insn = .{ .pushframe = .{ .slots = 0, .preserved = &.{3} } },
-            .want = error.PreservedRegistersUnsupported,
-        },
-        .{
-            .insn = .{ .popframe = .{ .slots = 0, .preserved = &.{3} } },
-            .want = error.PreservedRegistersUnsupported,
-        },
     };
 
     var pools = Pools.init(mem);
