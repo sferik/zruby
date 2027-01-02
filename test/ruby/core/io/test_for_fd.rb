@@ -1,13 +1,15 @@
 require_relative "../../helper"
 
 class TestIOForFd < ZRuby::TestCase
+  class Sub < IO; end
+
   def with_fd
     IO.pipe { |r, _| yield r.fileno }
   end
 
   def test_path
     with_fd do |fd|
-      [IO, File, Class.new(IO)].each do |klass|
+      [IO, File, Sub].each do |klass|
         io = klass.for_fd(fd, path: "/some/path", autoclose: false)
         assert_instance_of klass, io
         assert_equal "/some/path", io.path
