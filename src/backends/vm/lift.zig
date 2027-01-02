@@ -1476,15 +1476,26 @@ test "lifting a call reads its overflow arguments off the stack" {
     try testing.expect(both.sawInsn(.dropargs));
 }
 
-test "lifting a call saves and restores the values live across it" {
+test "lifting a call preserves values live across it in callee-saved registers and spill slots" {
     const mem = testing.allocator;
     const vm = try Process.init(mem);
     defer vm.deinit(mem);
 
-    // Values live across calls: `one` pops them as it returns, and `wide`, whose
-    // overflow arguments sit above them, leaves it to a `popregs`. The lift has to
-    // replay both as plain copies.
-    const both = try expectRoundTripWithRegs(mem, vm,
+    // With all 16 registers, values live across calls stay in callee-saved registers;
+    // with only 4 caller-saved registers, they split and spill to stack slots.
+    const callee_saved = try expectRoundTripWithRegs(mem, vm,
+        \\ def f(a, b)
+        \\   x = a.one
+        \\   y = b.wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
+        \\   z = b.two
+        \\   [x, y, z]
+        \\ end
+    , 0, lir.num_regs);
+    defer callee_saved.deinit(mem);
+    try testing.expect(callee_saved.sawInsn(.pushframe));
+    try testing.expect(callee_saved.sawInsn(.popframe));
+
+    const spilled = try expectRoundTripWithRegs(mem, vm,
         \\ def f(a, b)
         \\   x = a.one
         \\   y = b.wide(1, 2, 3, 4, 5, 6, 7, 8, 9)
@@ -1492,10 +1503,9 @@ test "lifting a call saves and restores the values live across it" {
         \\   [x, y, z]
         \\ end
     , 0, 4);
-    defer both.deinit(mem);
-
-    try testing.expect(both.sawInsn(.pushregs));
-    try testing.expect(both.sawInsn(.popregs));
+    defer spilled.deinit(mem);
+    try testing.expect(spilled.sawInsn(.strslot));
+    try testing.expect(spilled.sawInsn(.ldrslot));
 }
 
 test "lifting an index assignment restores what it saved, with no result to place" {

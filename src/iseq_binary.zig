@@ -192,7 +192,7 @@ pub fn computeTargetHash() u64 {
 
 pub fn computeTargetHashForTable(prims: []const primitive.Builtin) u64 {
     var hasher = std.hash.Wyhash.init(0);
-    const regs: [2]usize = .{ lir.num_regs, lir.total_regs };
+    const regs: [3]usize = .{ lir.num_regs, lir.total_regs, lir.first_callee_saved };
     hasher.update(std.mem.sliceAsBytes(&regs));
     inline for (@typeInfo(vm_interp.Op).@"enum".field_names) |name| {
         hasher.update(name);
